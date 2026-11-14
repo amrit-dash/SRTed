@@ -8,6 +8,14 @@ Outputs: Hinglish (Roman letters, verbatim), English translation, native script,
 Live: https://srted.web.app (also https://srtgenai.web.app and https://ai-subs-amrit.web.app). Admin: `/admin`.
 Firebase / GCP project: `ai-subs-amrit` ("SRTed"), Blaze, ₹500/month budget alert. Region `us-central1`.
 
+## Docs
+
+- [Architecture](docs/ARCHITECTURE.md): components, functions, data model, access, secrets
+- [Worker pipeline](docs/WORKER.md): stages, output types, Sarvam retries, tunables
+- [Deploy](docs/DEPLOY.md): `deploy.sh` modes, setup, key rotation, cost
+- [Development](docs/DEVELOPMENT.md): local runs, tests, layout
+- [Changelog](CHANGELOG.md)
+
 ## How it works
 
 ```
@@ -60,6 +68,8 @@ One-time manual step for a new project: Firebase console → Authentication → 
 
 Local worker run (needs ffmpeg + `pip install torch==2.5.1 torchaudio==2.5.1 requests`):
 `SARVAM_API_KEY=… python worker/pipeline.py in.mp4 out.srt hinglish`
+
+Tests: `cd worker && python -m pytest -q tests` (see [Development](docs/DEVELOPMENT.md)).
 
 ## Cost
 
