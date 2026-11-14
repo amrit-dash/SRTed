@@ -1,0 +1,2 @@
+{ "name": "SRTed", "short_name": "SRTed", "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }],
+  "start_url": "/", "display": "standalone", "background_color": "#EEF0F4", "theme_color": "#1B1D24" }

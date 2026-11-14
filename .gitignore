@@ -1,0 +1,12 @@
+node_modules/
+functions/lib/
+web/dist/
+__pycache__/
+.firebase/
+*.log
+.env*
+.gstack/
+*.tsbuildinfo
+.pytest_cache/
+.venv/
+.DS_Store
