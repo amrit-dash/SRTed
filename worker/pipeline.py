@@ -21,6 +21,8 @@ import torch
 from torchaudio.pipelines import MMS_FA as bundle
 
 SARVAM = "https://api.sarvam.ai"
+TRANSIENT_400 = "Failed to read the file"  # Sarvam's answer to an empty/truncated upload
+RETRY_DELAYS_400 = (2, 4, 8, 16)
 SR = 16000
 
 # segmentation
@@ -38,18 +40,35 @@ class Sarvam:
         self.stt_model, self.translate_model = stt_model, translate_model
 
     def _post(self, path, retries=8, **kw):
-        err = None
-        for k in range(retries):
+        """POST with retries.
+
+        Every attempt rewinds each upload in `files` first: without that, a resend after a
+        429/5xx/network error uploads an empty body and Sarvam answers
+        400 "Failed to read the file". That 400 gets its own extra budget of
+        len(RETRY_DELAYS_400) retries; 401/403 and any other 400 are final.
+        """
+        err, k, flaky = None, 0, 0
+        while k < retries:
+            for v in (kw.get("files") or {}).values():
+                if isinstance(v, (tuple, list)) and len(v) > 1 and hasattr(v[1], "seek"):
+                    v[1].seek(0)
             try:
                 r = requests.post(SARVAM + path, headers={"api-subscription-key": self.key}, timeout=120, **kw)
                 if r.status_code == 200:
                     return r.json()
                 err = f"{r.status_code} {r.text[:300]}"
+                if r.status_code == 400 and TRANSIENT_400 in r.text and flaky < len(RETRY_DELAYS_400):
+                    time.sleep(RETRY_DELAYS_400[flaky])
+                    flaky += 1
+                    continue
                 if r.status_code in (400, 401, 403):
                     break  # not retryable
             except requests.RequestException as e:
                 err = str(e)
-            time.sleep(2 * (k + 1))
+            k += 1
+            time.sleep(2 * k)
+        if self.key and err:
+            err = err.replace(self.key, "***")
         raise RuntimeError(f"Sarvam {path} failed: {err}")
 
     def stt(self, wav_path: str) -> str:
