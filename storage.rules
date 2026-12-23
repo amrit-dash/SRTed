@@ -14,16 +14,28 @@ service firebase.storage {
         && (request.resource.contentType.matches('audio/.*') || request.resource.contentType.matches('video/.*'));
       allow read, update, delete: if false;
     }
-    // Finished SRTs + audio preview: owner can read.
-    match /outputs/{uid}/{file=**} {
-      allow read: if request.auth != null && request.auth.uid == uid;
-      allow write: if false;
+    // Sharing lives on the job document: sharedWith = everyone with access, editors = those who can also save.
+    // Storage rules may read at most 2 Firestore documents per request, so owner checks always come first.
+    function owner(uid) { return request.auth != null && request.auth.uid == uid; }
+    function sharedIn(uid, job, field) {
+      let j = firestore.get(/databases/(default)/documents/jobs/$(job)).data;
+      return request.auth != null && request.auth.token.email_verified == true
+        && j.uid == uid && request.auth.token.email.lower() in j[field];
     }
-    // Subtitles edited in the browser editor: owner can save one edited.srt per job (plain text, under 2 MB).
-    match /outputs/{uid}/{job}/edited.srt {
-      allow read: if request.auth != null && request.auth.uid == uid;
-      allow write: if request.auth != null && request.auth.uid == uid && approved()
-        && request.resource.size < 2 * 1024 * 1024 && request.resource.contentType.matches('text/.*|application/x-subrip.*');
+    function isAdmin() {
+      return request.auth != null && request.auth.token.email_verified == true
+        && firestore.exists(/databases/(default)/documents/admins/$(request.auth.token.email.lower()));
+    }
+    function canSave(uid, job) { return (owner(uid) && approved()) || (!owner(uid) && (isAdmin() || sharedIn(uid, job, 'editors'))); }
+
+    // Finished SRTs, word document, audio preview: owner, admins and people it's shared with can read.
+    match /outputs/{uid}/{job}/{file=**} {
+      allow read: if owner(uid) || isAdmin() || sharedIn(uid, job, 'sharedWith');
+    }
+    // The word document (words + timings + versions) edited in the browser: owner, admins and editors can save it (JSON, under 5 MB).
+    match /outputs/{uid}/{job}/doc.json {
+      allow create, update: if canSave(uid, job)
+        && request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('application/json.*');
     }
   }
 }

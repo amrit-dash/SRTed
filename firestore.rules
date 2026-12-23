@@ -7,7 +7,8 @@ service cloud.firestore {
 
     // Jobs are created/updated only by Cloud Functions + the worker (admin SDK bypasses rules).
     match /jobs/{id} {
-      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      // Owner, people the owner shared the file with (lowercase emails, set by shareJob), or an admin.
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || me() in resource.data.sharedWith || isAdmin());
       allow write: if false;
     }
     match /allowlist/{email} {

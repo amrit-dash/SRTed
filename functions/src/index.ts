@@ -15,6 +15,7 @@ const PROJECT = process.env.GCLOUD_PROJECT!;
 const JOB_NAME = `projects/${PROJECT}/locations/${REGION}/jobs/subs-worker`;
 const SECRET = `projects/${PROJECT}/secrets/sarvam-api-key`;
 const DAILY_LIMIT = 20;
+const SHARE_LIMIT = 25; // people per file
 
 const OUTPUTS = ["hinglish", "english", "native", "english_audio"] as const;
 const LANGS = ["hi-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN", "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"];
@@ -135,6 +136,56 @@ async function reason(r: Response) {
   } catch { return t.slice(0, 200); }
 }
 
+/** Give an older file exact word timings from its saved audio copy (worker MODE=words). Owner, editor or admin. No Sarvam cost. */
+export const prepareWords = onCall(async (req) => {
+  const e = email(req);
+  const { jobId } = req.data ?? {};
+  if (typeof jobId !== "string" || !/^[\w-]{1,64}$/.test(jobId)) throw new HttpsError("invalid-argument", "Bad file id.");
+  const ref = db.doc(`jobs/${jobId}`);
+  const job = (await ref.get()).data();
+  if (!job || (job.uid !== req.auth!.uid && !(job.editors ?? []).includes(e) && !(await isAdmin(e)))) throw new HttpsError("permission-denied", "This isn't your file.");
+  if (job.status !== "done" || !job.audioPath) throw new HttpsError("failed-precondition", "This file has no audio copy to time words against.");
+  const beat = (job.updatedAt as Timestamp | undefined)?.toMillis() ?? 0;
+  if (job.wordsStatus === "preparing" && Date.now() - beat < 10 * 60 * 1000) return { started: false };
+  await ref.update({ wordsStatus: "preparing", updatedAt: FieldValue.serverTimestamp() });
+  try {
+    await jobs.runJob({
+      name: JOB_NAME,
+      overrides: { containerOverrides: [{ env: [{ name: "JOB_ID", value: jobId }, { name: "MODE", value: "words" }] }] },
+    });
+  } catch (err) {
+    await ref.update({ wordsStatus: "error", wordsError: String(err).slice(0, 300) });
+    throw new HttpsError("internal", "Could not start the worker.");
+  }
+  return { started: true };
+});
+
+/** Share one file with someone by email. role "view" or "edit" adds or changes them, null removes them.
+ *  Owner or admin only, except that anyone can remove themselves. Sharing never gives upload rights. */
+export const shareJob = onCall(async (req) => {
+  const e = email(req);
+  const { jobId, email: target, role } = req.data ?? {};
+  if (typeof jobId !== "string" || !/^[\w-]{1,64}$/.test(jobId)) throw new HttpsError("invalid-argument", "Bad file id.");
+  if (role !== "view" && role !== "edit" && role !== null) throw new HttpsError("invalid-argument", "Bad access level.");
+  const who = String(target ?? "").trim().toLowerCase();
+  if (who.length > 200 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(who)) throw new HttpsError("invalid-argument", "That doesn't look like an email address.");
+  const ref = db.doc(`jobs/${jobId}`);
+  const admin = await isAdmin(e);
+  await db.runTransaction(async (tx) => {
+    const job = (await tx.get(ref)).data();
+    const canShare = admin || job?.uid === req.auth!.uid;
+    if (!job || (!canShare && !(role === null && who === e))) throw new HttpsError("permission-denied", "Only the person who uploaded this file or an admin can share it.");
+    if (role && who === job.email) throw new HttpsError("invalid-argument", "This file already belongs to that person.");
+    const others = (list?: string[]) => (list ?? []).filter((x) => x !== who);
+    const sharedWith = others(job.sharedWith), editors = others(job.editors);
+    if (role) sharedWith.push(who);
+    if (role === "edit") editors.push(who);
+    if (sharedWith.length > SHARE_LIMIT) throw new HttpsError("resource-exhausted", `A file can be shared with up to ${SHARE_LIMIT} people.`);
+    tx.update(ref, { sharedWith, editors });
+  });
+  return { ok: true };
+});
+
 /** Delete a file's job, SRT, edited copy, audio preview and any leftover upload. Owner or admin. */
 export const deleteJob = onCall(async (req) => {
   const e = email(req);
@@ -145,8 +196,8 @@ export const deleteJob = onCall(async (req) => {
   if (!snap.exists) return { deleted: false };
   const job = snap.data()!;
   if (job.uid !== req.auth!.uid && !(await isAdmin(e))) throw new HttpsError("permission-denied", "This isn't your file.");
-  const created = (job.createdAt as Timestamp | undefined)?.toMillis() ?? 0;
-  const busy = !["done", "error"].includes(job.status) && Date.now() - created < 2 * 3600 * 1000;
+  const beat = ((job.updatedAt ?? job.startedAt ?? job.createdAt) as Timestamp | undefined)?.toMillis() ?? 0;
+  const busy = !["done", "error"].includes(job.status) && Date.now() - beat < 10 * 60 * 1000; // quiet 10 min = worker died
   if (busy) throw new HttpsError("failed-precondition", "This file is still being processed. Delete it once it finishes.");
   const bucket = getStorage().bucket();
   await bucket.deleteFiles({ prefix: `outputs/${job.uid}/${jobId}/` });

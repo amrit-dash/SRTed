@@ -1,28 +1,55 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { User } from "firebase/auth";
-import { doc, getDoc } from "firebase/firestore";
-import { getBlob, ref, uploadString } from "firebase/storage";
-import { db, Job, OUTPUTS, storage } from "./firebase";
+import { doc as fsDoc, onSnapshot } from "firebase/firestore";
+import { getBlob, getMetadata, ref, uploadString } from "firebase/storage";
+import { call, db, Job, OUTPUTS, storage } from "./firebase";
 import { editedPath, langName, saveBlob } from "./Home";
 import { link } from "./nav";
-import { Cue, fmt, newId, parseSrt, parseTime, toSrt } from "./srt";
+import { fmt, parseTime } from "./srt";
+import * as D from "./doc";
+import { Modal, roleOf, ShareDialog, ShareIcon } from "./Share";
 
-const MIN = 0.2; // shortest allowed line, seconds
-const GAP = 0.02; // space kept between neighbouring lines
+type Cue = D.Caption;
 const PEAKS_PER_SEC = 100;
+const prepareWords = call<{ jobId: string }, { started: boolean }>("prepareWords");
+const docPath = (job: Job, name = "doc.json") => `outputs/${job.uid}/${job.id}/${name}`;
+const readText = async (path: string) => (await getBlob(ref(storage, path))).text();
 
-export default function Editor({ jobId, user }: { jobId: string; user: User }) {
+/** Which saved copy of the word document is live, and who saved it. null = never saved. */
+async function savedCopy(job: Job): Promise<{ gen: string; by?: string } | null> {
+  try { const m = await getMetadata(ref(storage, docPath(job))); return { gen: m.generation, by: m.customMetadata?.savedBy }; }
+  catch (e: any) { if (e?.code === "storage/object-not-found") return null; throw e; }
+}
+
+/** The word document for a file: saved edits, else the worker's, else built from the SRT (estimated word times). */
+export async function loadDoc(job: Job): Promise<D.Doc> {
+  try { return JSON.parse(await readText(docPath(job))) as D.Doc; } catch { /* none yet */ }
+  try { return D.docFromSrt(await readText(editedPath(job)), job.pauseSplit ?? 0.6); } catch { /* not edited */ }
+  return D.docFromSrt(await readText(job.outputPath!), job.pauseSplit ?? 0.6);
+}
+
+export default function Editor({ jobId, user, admin = false }: { jobId: string; user: User; admin?: boolean }) {
   const [job, setJob] = useState<Job | null>(null);
   const [loadErr, setLoadErr] = useState("");
-  const [cues, setCuesState] = useState<Cue[]>([]);
-  const cuesRef = useRef<Cue[]>([]);
-  const original = useRef<Cue[]>([]);
-  const past = useRef<Cue[][]>([]);
-  const future = useRef<Cue[][]>([]);
-  const [, bump] = useState(0); // re-render after undo stack changes
+  const [doc, setDocState] = useState<D.Doc | null>(null);
+  const docRef = useRef<D.Doc | null>(null);
+  const original = useRef<D.Doc | null>(null);
+  const past = useRef<D.Doc[]>([]);
+  const future = useRef<D.Doc[]>([]);
+  const [, bump] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [save, setSave] = useState<{ busy?: boolean; err?: string; at?: Date; edited?: boolean }>({});
   const [sel, setSel] = useState<number | null>(null);
+  const [vid, setVid] = useState("sentences");
+  const vidRef = useRef(vid); vidRef.current = vid;
+  const [modal, setModal] = useState<"help" | "version" | "ass" | "share" | null>(null);
+  const loadedGen = useRef<string | null>(null); // saved copy this editor started from: a different one live = someone else saved
+  const [conflict, setConflict] = useState<{ by?: string } | null>(null);
+  const role = job ? roleOf(job, user, admin) : null;
+  const canShare = role === "owner" || role === "admin";
+  const canEdit = canShare || role === "edit";
+  const canEditRef = useRef(false); canEditRef.current = canEdit;
+  const [karaoke, setKaraoke] = useState(false);
 
   const audio = useRef<HTMLAudioElement>(null);
   const [src, setSrc] = useState<string | null>(null);
@@ -35,39 +62,43 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
   const stopAt = useRef<number | null>(null);
   const [view, setView] = useState(() => (innerWidth < 620 ? 12 : 30)); // seconds visible in the timeline
   const [t0, setT0Raw] = useState(0);
-  const [help, setHelp] = useState(false);
   const selRef = useRef<number | null>(null); selRef.current = sel;
 
-  // ---------- load job, subtitles (edited copy first), audio + waveform
+  const reset = (d: D.Doc) => { docRef.current = d; setDocState(d); past.current = []; future.current = []; setDirty(false); bump((n) => n + 1); };
+
+  // ---------- load: job (live, for word-timing progress), word document, audio + waveform
+  useEffect(() => {
+    if (import.meta.env.DEV && jobId.startsWith("demo")) return;
+    return onSnapshot(fsDoc(db, "jobs", jobId), (s) => s.exists() && setJob((j) => ({ ...(j ?? {}), id: s.id, ...s.data() }) as Job),
+      () => setLoadErr(noAccess(user))); // access removed while open
+  }, [jobId]);
   useEffect(() => {
     let alive = true, url = "";
     (async () => {
       try {
-        if (import.meta.env.DEV && jobId === "demo") { // local screenshots only
+        if (import.meta.env.DEV && jobId.startsWith("demo")) { // local screenshots only
           const srt = (await import("../../../Aman Final Draft - Hinglish.srt?raw")).default as string;
-          const cs = parseSrt(srt);
-          setJob({ id: "demo", uid: user.uid, email: "", fileName: "Aman Final Draft.mp4", output: "hinglish", status: "done", outputPath: "x/demo.srt" } as Job);
-          cuesRef.current = cs; setCuesState(cs); original.current = cs;
-          const pk = new Float32Array(70000); cs.forEach((c) => { for (let i = Math.floor(c.start * 100); i < c.end * 100 - 30; i++) pk[i] = 0.3 + Math.abs(Math.sin(i * 0.37)) * 0.6; });
+          const d = D.docFromSrt(srt);
+          setJob({ id: "demo", uid: jobId === "demo" ? user.uid : "other", sharedWith: [user.email!], email: "owner@example.com", fileName: "Aman Final Draft.mp4", output: "hinglish", status: "done", outputPath: "x/demo.srt" } as Job);
+          original.current = d; reset(d);
+          const pk = new Float32Array(70000); d.words.forEach((w) => { for (let i = Math.floor(w.s * 100); i < w.e * 100; i++) pk[i] = 0.3 + Math.abs(Math.sin(i * 0.37)) * 0.6; });
           for (let i = 0; i < pk.length; i++) if (!pk[i]) pk[i] = Math.random() * 0.06;
           setPeaks(pk); setDur(690);
           return;
         }
-        const s = await getDoc(doc(db, "jobs", jobId));
-        if (!s.exists()) throw new Error("This file doesn't exist, or it isn't yours.");
+        const { getDoc } = await import("firebase/firestore");
+        const s = await getDoc(fsDoc(db, "jobs", jobId));
+        if (!s.exists()) throw new Error(noAccess(user));
         const j = { id: s.id, ...s.data() } as Job;
-        if (j.uid !== user.uid) throw new Error("Only the person who uploaded this file can edit it.");
+        if (!roleOf(j, user, admin)) throw new Error(noAccess(user));
         if (j.status !== "done" || !j.outputPath) throw new Error("This file is still being processed. Come back when it's done.");
+        const saved = await savedCopy(j); // before the document itself, so a save in between shows up as a conflict
+        const d = await loadDoc(j);
         if (!alive) return;
-        setJob(j);
-        const orig = parseSrt(await (await getBlob(ref(storage, j.outputPath))).text());
-        original.current = orig;
-        let edited: Cue[] | null = null;
-        try { edited = parseSrt(await (await getBlob(ref(storage, editedPath(j)))).text()); } catch { /* not edited yet */ }
-        if (!alive) return;
-        const start = edited ?? orig;
-        cuesRef.current = start; setCuesState(start);
-        setSave({ edited: !!edited });
+        loadedGen.current = saved?.gen ?? null;
+        setJob(j); reset(d);
+        setSave({ edited: !!saved });
+        loadOriginal(j).then((o) => { original.current = o; });
         if (j.audioPath) {
           const blob = await getBlob(ref(storage, j.audioPath));
           if (!alive) return;
@@ -76,76 +107,67 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
           computePeaks(blob).then((p) => alive && setPeaks(p)).catch(() => {});
         }
       } catch (e: any) {
-        if (alive) setLoadErr(e?.code === "storage/object-not-found" ? "The subtitle file has expired (files are kept 30 days)." : e?.message ?? String(e));
+        if (alive) setLoadErr(e?.code === "permission-denied" || e?.code === "storage/unauthorized" ? noAccess(user)
+          : e?.code === "storage/object-not-found" ? "The subtitle file has expired (files are kept 30 days)." : e?.message ?? String(e));
       }
     })();
     return () => { alive = false; if (url) URL.revokeObjectURL(url); };
-  }, [jobId, user.uid]);
+  }, [jobId, user.uid]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ---------- edits with undo
-  const apply = useCallback((fn: (c: Cue[]) => Cue[], record = true) => {
-    const prev = cuesRef.current, next = fn(prev);
+  const reload = async (j: Job) => {
+    try {
+      const saved = await savedCopy(j), d = await loadDoc(j);
+      loadedGen.current = saved?.gen ?? null;
+      reset(d); setSel(null); setConflict(null); setSave({ edited: true });
+      if (!d.versions.some((v) => v.id === vidRef.current)) setVid("sentences");
+    } catch (e: any) { setSave({ err: e?.message ?? String(e) }); }
+  };
+
+  // word timings finished on the server: load the new document
+  const wordsStatus = job?.wordsStatus;
+  const prevStatus = useRef(wordsStatus);
+  useEffect(() => {
+    // unsaved edits here (someone else started the timing): keep them, saving then reports the newer copy
+    if (prevStatus.current === "preparing" && wordsStatus === "ready" && job && !dirty) reload(job);
+    prevStatus.current = wordsStatus;
+  }, [wordsStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---------- edits with undo (every edit returns a new document)
+  const apply = useCallback((fn: (d: D.Doc) => D.Doc, record = true) => {
+    const prev = docRef.current; if (!prev || !canEditRef.current) return;
+    const next = fn(prev);
     if (next === prev) return;
     if (record) { past.current.push(prev); if (past.current.length > 200) past.current.shift(); future.current = []; }
-    cuesRef.current = next; setCuesState(next); setDirty(true); bump((n) => n + 1);
+    docRef.current = next; setDocState(next); setDirty(true); bump((n) => n + 1);
   }, []);
   const undo = useCallback(() => {
-    const p = past.current.pop(); if (!p) return;
-    future.current.push(cuesRef.current); cuesRef.current = p; setCuesState(p); setDirty(true); bump((n) => n + 1);
+    const p = past.current.pop(); if (!p || !docRef.current) return;
+    future.current.push(docRef.current); docRef.current = p; setDocState(p); setDirty(true); bump((n) => n + 1);
   }, []);
   const redo = useCallback(() => {
-    const f = future.current.pop(); if (!f) return;
-    past.current.push(cuesRef.current); cuesRef.current = f; setCuesState(f); setDirty(true); bump((n) => n + 1);
+    const f = future.current.pop(); if (!f || !docRef.current) return;
+    past.current.push(docRef.current); docRef.current = f; setDocState(f); setDirty(true); bump((n) => n + 1);
   }, []);
 
-  const setTimes = useCallback((id: number, start: number, end: number, record = true) => apply((cs) => {
-    const i = cs.findIndex((c) => c.id === id); if (i < 0) return cs;
-    const lo = i > 0 ? cs[i - 1].end + GAP : 0, hi = i < cs.length - 1 ? cs[i + 1].start - GAP : Infinity;
-    let s = Math.max(lo, Math.min(start, hi - MIN)), e = Math.min(hi, Math.max(end, s + MIN));
-    s = round2(s); e = round2(e);
-    if (s === cs[i].start && e === cs[i].end) return cs;
-    const n = cs.slice(); n[i] = { ...cs[i], start: s, end: e }; return n;
-  }, record), [apply]);
+  const cues = useMemo(() => (doc ? D.captions(doc, vid) : []), [doc, vid]);
+  const cuesRef = useRef<Cue[]>([]); cuesRef.current = cues;
 
-  const typing = useRef<number | null>(null);
+  const setTimes = useCallback((id: number, s: number, e: number, record = true) => apply((d) => D.setTimes(d, vidRef.current, id, s, e), record), [apply]);
+  const shiftCue = useCallback((id: number, dt: number, record = true) => apply((d) => D.shift(d, vidRef.current, id, dt), record), [apply]);
   const setText = useCallback((id: number, text: string) => {
-    const record = typing.current !== id; typing.current = id;
-    apply((cs) => cs.map((c) => (c.id === id ? { ...c, text } : c)), record);
+    let nid = id;
+    apply((d) => { const r = D.setText(d, vidRef.current, id, text); nid = r.id; return r.doc; });
+    if (selRef.current === id) setSel(nid);
   }, [apply]);
-  const endTyping = useCallback(() => { typing.current = null; }, []);
-
-  const remove = useCallback((id: number) => apply((cs) => cs.filter((c) => c.id !== id)), [apply]);
+  const remove = useCallback((id: number) => apply((d) => D.removeCaption(d, vidRef.current, id)), [apply]);
   const addAfter = useCallback((id: number) => {
-    const add: Cue = { id: newId(), start: 0, end: 0, text: "" };
-    apply((cs) => {
-      const i = cs.findIndex((c) => c.id === id); if (i < 0) return cs;
-      const c = cs[i], next = cs[i + 1], room = (next ? next.start : c.end + 3) - c.end;
-      if (room >= 0.5) { // put the new line in the gap after this one
-        add.start = round2(c.end + GAP); add.end = round2(Math.min(c.end + 2, (next?.start ?? Infinity) - GAP));
-        return [...cs.slice(0, i + 1), add, ...cs.slice(i + 1)];
-      }
-      const mid = round2((c.start + c.end) / 2); // no gap: split this line's time in half
-      add.start = round2(mid + GAP); add.end = c.end;
-      return [...cs.slice(0, i), { ...c, end: mid }, add, ...cs.slice(i + 1)];
-    });
-    setSel(add.id);
+    let nid = id;
+    apply((d) => { const r = D.addAfter(d, vidRef.current, id); nid = r.id; return r.doc; });
+    setSel(nid);
+    setTimeout(() => (document.querySelector(`[data-cue="${nid}"] textarea`) as HTMLTextAreaElement | null)?.focus(), 50);
   }, [apply]);
-  const mergeNext = useCallback((id: number) => apply((cs) => {
-    const i = cs.findIndex((c) => c.id === id); if (i < 0 || i === cs.length - 1) return cs;
-    const a = cs[i], b = cs[i + 1];
-    return [...cs.slice(0, i), { ...a, end: b.end, text: `${a.text.trim()} ${b.text.trim()}`.trim() }, ...cs.slice(i + 2)];
-  }), [apply]);
-  const splitAt = useCallback((id: number) => {
-    const t = timeRef.current;
-    apply((cs) => {
-      const i = cs.findIndex((c) => c.id === id), c = cs[i];
-      if (!c || t <= c.start + MIN || t >= c.end - MIN) return cs;
-      const words = c.text.split(/\s+/), k = Math.max(1, Math.min(words.length - 1, Math.round(words.length * (t - c.start) / (c.end - c.start))));
-      const a = { ...c, end: round2(t), text: words.slice(0, k).join(" ") };
-      const b = { id: newId(), start: round2(t + GAP), end: c.end, text: words.slice(k).join(" ") };
-      return [...cs.slice(0, i), a, b, ...cs.slice(i + 1)];
-    });
-  }, [apply]);
+  const mergeNext = useCallback((id: number) => apply((d) => D.mergeNext(d, vidRef.current, id)), [apply]);
+  const splitAt = useCallback((id: number) => apply((d) => D.splitAt(d, vidRef.current, id, timeRef.current)), [apply]);
 
   // ---------- playback
   const seek = useCallback((t: number) => {
@@ -186,7 +208,6 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
     setView(nv); setT0Raw(Math.max(0, Math.min(Math.max(0, total - nv), c - ((c - t0) / view) * nv)));
   }, [t0, view, total]);
   useEffect(() => { setT0Raw((x) => fit(x)); }, [fit]);
-  // keep the playhead in view while playing, and after seeking
   useEffect(() => {
     if (time > t0 + view * 0.94 || time < t0) setT0(time - view * 0.1);
   }, [time]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -202,18 +223,39 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
   const activeRef = useRef<Cue | null>(null); activeRef.current = active;
 
   // ---------- save / download
-  const doSave = useCallback(async () => {
-    if (!job) return;
+  const doSave = useCallback(async (replace = false) => {
+    if (!job || !docRef.current || !canEditRef.current) return;
+    (document.activeElement as HTMLElement | null)?.blur(); // commit a line still being typed
+    await new Promise((r) => setTimeout(r, 0));
     setSave((s) => ({ ...s, busy: true, err: "" }));
     try {
-      await uploadString(ref(storage, editedPath(job)), toSrt(cuesRef.current), "raw", { contentType: "text/plain; charset=utf-8" });
-      setDirty(false); setSave({ at: new Date(), edited: true });
+      const live = await savedCopy(job);
+      if (!replace && (live?.gen ?? null) !== loadedGen.current) { // someone saved since this was opened: ask, never overwrite silently
+        setConflict({ by: live?.by }); setSave((s) => ({ ...s, busy: false })); return;
+      }
+      const sent = docRef.current;
+      const r = await uploadString(ref(storage, docPath(job)), JSON.stringify(sent), "raw",
+        { contentType: "application/json", customMetadata: { savedBy: user.email ?? "" } });
+      loadedGen.current = r.metadata.generation; setConflict(null);
+      setDirty(docRef.current !== sent); setSave({ at: new Date(), edited: true });
     } catch (e: any) { setSave((s) => ({ ...s, busy: false, err: e?.message ?? String(e) })); }
-  }, [job]);
-  const download = () => job && saveBlob(new Blob([toSrt(cuesRef.current)], { type: "application/x-subrip" }), job.outputPath!.split("/").pop()!);
+  }, [job, user.email]);
+  const baseName = () => job!.outputPath!.split("/").pop()!.replace(/\.srt$/i, "");
+  const verName = doc ? D.version(doc, vid).name : "";
+  const fileName = (ext: string) => `${baseName()}${vid === "sentences" ? "" : ` - ${verName}`}.${ext}`;
+  const downloadSrt = () => job && saveBlob(new Blob([D.toSrt(cuesRef.current)], { type: "application/x-subrip" }), fileName("srt"));
+  const downloadAss = (st: D.AssStyle) => job && saveBlob(new Blob([D.toAss(cuesRef.current, st, job.fileName)], { type: "text/x-ssa" }),
+    `${baseName()}${vid === "sentences" ? "" : ` - ${verName}`} - karaoke.ass`);
   const restore = () => {
-    if (!confirm("Replace your edits with the AI version? You can undo this until you leave the page.")) return;
-    apply(() => original.current.map((c) => ({ ...c })));
+    if (!original.current) return;
+    if (!confirm("Replace your edits and all versions with the AI version? You can undo this until you leave the page.")) return;
+    setVid("sentences");
+    apply(() => original.current!);
+  };
+  const getExact = async () => {
+    if (!job) return;
+    if (dirty) { alert("Save your changes first, then get exact timings."); return; }
+    try { await prepareWords({ jobId: job.id }); } catch (e: any) { alert(e?.message ?? String(e)); }
   };
 
   useEffect(() => {
@@ -230,6 +272,7 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
       const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
       if (mod && k === "s") { e.preventDefault(); doSave(); return; }
       if (field) { if (e.key === "Escape") field.blur(); return; } // typing: leave the rest to the field
+      if (modal && modal !== "help") return;
       if (mod && (k === "z" || k === "y")) { e.preventDefault(); (k === "y" || e.shiftKey) ? redo() : undo(); return; }
       if (mod || e.altKey) return;
       const cs = cuesRef.current, target = selRef.current ?? activeRef.current?.id ?? null;
@@ -254,64 +297,112 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
         case "p": if (idx >= 0) playCue(cs[idx].id); break;
         case "=": case "+": zoom(view / 1.5, timeRef.current); break;
         case "-": case "_": zoom(view * 1.5, timeRef.current); break;
-        case "?": setHelp((h) => !h); break;
-        case "Escape": setHelp(false); setSel(null); break;
+        case "?": setModal((m) => (m === "help" ? null : "help")); break;
+        case "Escape": setModal(null); setSel(null); break;
         default: hit = false;
       }
       if (hit) e.preventDefault();
     };
     addEventListener("keydown", on);
     return () => removeEventListener("keydown", on);
-  }, [doSave, undo, redo, toggle, seek, setTimes, splitAt, mergeNext, addAfter, remove, playCue, zoom, view]);
+  }, [doSave, undo, redo, toggle, seek, setTimes, splitAt, mergeNext, addAfter, remove, playCue, zoom, view, modal]);
 
   if (loadErr) return (
-    <div className="card notice"><h2>Can't open the editor</h2><p className="muted">{loadErr}</p>
+    <div className="card notice"><h2>Can't open this file</h2><p className="muted">{loadErr}</p>
       <a className="btn" href="/" onClick={link}>Back to your subtitles</a></div>
   );
-  if (!job) return <div className="card skeleton" aria-busy="true"><div /><div /><div /></div>;
+  if (!job || !doc) return <div className="card skeleton" aria-busy="true"><div /><div /><div /></div>;
 
   const label = OUTPUTS.find((o) => o.id === job.output)?.title ?? job.output;
   const back = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (dirty && !confirm("You have unsaved changes. Leave without saving?")) { e.preventDefault(); return; }
     link(e);
   };
+  const preparing = job.wordsStatus === "preparing";
+  const ver = D.version(doc, vid);
+  const lit = karaoke && active ? active.words.findIndex((w, i) => w.s <= time && (i === active.words.length - 1 || time < active.words[i + 1].s)) : -1;
 
   return (
-    <div className="editor">
+    <div className={`editor ${canEdit ? "" : "readonly"}`}>
       <div className="ed-bar">
         <div className="ed-title">
-          <a href="/" onClick={back} className="back" aria-label="Back to your subtitles">
+          <a href={role === "admin" ? "/admin" : "/"} onClick={back} className="back" aria-label={role === "admin" ? "Back to admin" : "Back to your subtitles"}>
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor"
               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
           </a>
           <div className="job-info">
             <strong className="fname">{job.fileName}</strong>
             <span className="muted small">{label}{job.output === "native" ? ` (${langName(job.language)})` : ""}, {cues.length} lines
-              {save.edited ? ", edited" : ""}</span>
+              {save.edited ? ", edited" : ""}{role !== "owner" ? `, from ${job.email}` : ""}</span>
           </div>
         </div>
         <div className="ed-actions">
-          <button className="icon" onClick={undo} disabled={!past.current.length} title="Undo (Ctrl/Cmd + Z)" aria-label="Undo">
+          {canEdit && <><button className="icon" onClick={undo} disabled={!past.current.length} title="Undo (Ctrl/Cmd + Z)" aria-label="Undo">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3" fill="none"
               stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
           <button className="icon" onClick={redo} disabled={!future.current.length} title="Redo (Shift + Ctrl/Cmd + Z)" aria-label="Redo">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden><path d="m15 14 5-5-5-5M20 9H10a6 6 0 0 0 0 12h3" fill="none"
-              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
-          <button className="icon" onClick={() => setHelp(true)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button></>}
+          <button className="icon" onClick={() => setModal("help")} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden><path d="M3 7h18v10H3zM7 11h.01M11 11h.01M15 11h.01M8 14h8" fill="none"
               stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg></button>
-          <span className={`save-state small ${save.err ? "error" : "muted"}`} role="status">
+          {canShare && <button className="icon" onClick={() => setModal("share")} title="Share" aria-label="Share this file"><ShareIcon /></button>}
+          {!canEdit && <span className="save-state small muted">View only</span>}
+          {canEdit && <><span className={`save-state small ${save.err ? "error" : "muted"}`} role="status">
             {save.busy ? "Saving…" : save.err ? `Not saved: ${save.err}` : dirty ? "Unsaved changes" : save.at ? <span className="cc inline">saved, sorted</span> : save.edited ? "Your edits are loaded" : "AI version"}
           </span>
-          <button onClick={doSave} disabled={!dirty || save.busy} title="Ctrl/Cmd + S">Save</button>
-          <button className="primary" onClick={download}>Download SRT</button>
+          <button onClick={() => doSave()} disabled={!dirty || save.busy || preparing} title="Ctrl/Cmd + S">Save</button></>}
+          <Menu label="Download" items={[
+            { label: `SRT (${ver.name})`, onClick: downloadSrt },
+            { label: `Karaoke ASS (${ver.name})…`, onClick: () => setModal("ass") },
+          ]} />
         </div>
       </div>
 
-      <section className="player" aria-label="Player">
+      {conflict && (
+        <div className="banner conflict" role="alert">
+          <span><b>{conflict.by && conflict.by !== user.email ? conflict.by : "Someone"}</b> saved changes to this file after you opened it. Yours aren't saved yet.</span>
+          <span className="share-acts">
+            <button onClick={() => { if (confirm("Load the saved version? Your unsaved changes are lost.")) reload(job); }}>Load their version</button>
+            <button onClick={() => { if (confirm("Replace the saved version with yours? Their changes are lost.")) doSave(true); }}>Replace with mine</button>
+          </span>
+        </div>
+      )}
+
+      <div className="versions" role="tablist" aria-label="Versions">
+        {doc.versions.map((v) => (
+          <span key={v.id} className={`vtab ${v.id === vid ? "on" : ""}`}>
+            <button role="tab" aria-selected={v.id === vid} onClick={() => { setVid(v.id); setSel(null); }}>{v.name}</button>
+            {canEdit && v.id === vid && v.n && <>
+              <button className="vact" title="Split this version again from the current words" onClick={() => apply((d) => D.resplit(d, v.id))}>Re-split</button>
+              <button className="vact" aria-label={`Delete version ${v.name}`} title="Delete this version (your word edits stay)"
+                onClick={() => { if (confirm(`Delete the "${v.name}" version? Word edits stay in the other versions.`)) { setVid("sentences"); apply((d) => D.removeVersion(d, v.id)); } }}>✕</button>
+            </>}
+          </span>
+        ))}
+        {canEdit && <button className="vnew" onClick={() => setModal("version")}>+ New version</button>}
+        {canEdit && <span className="muted small vhint">Text and timing edits apply to every version. Splits and joins are per version.</span>}
+      </div>
+
+      {(doc.approx || preparing || job.wordsStatus === "error") && (
+        <div className={`banner ${preparing ? "busy" : ""}`} role="status">
+          {preparing ? <>Timing every word against the audio. This takes about a minute per 10 minutes of audio; the editor reloads when it's done.</>
+            : job.wordsStatus === "error" ? <>Word timing failed: {job.wordsError ?? "unknown error"}. <button className="link" onClick={getExact}>Try again</button></>
+            : job.output === "english" ? <>Word timings are estimated for translated text, so karaoke highlights are approximate.</>
+            : !canEdit ? <>Word timings for this file are estimated, so karaoke highlights are approximate.</>
+            : job.audioPath ? <>Word timings for this file are estimated. <button className="link" onClick={getExact}>Get exact word timings</button> (free, about a minute).</>
+            : <>Word timings for this file are estimated, and it has no audio copy to time them against.</>}
+        </div>
+      )}
+
+      <section className={`player ${preparing ? "locked" : ""}`} aria-label="Player">
         <div className="preview" onClick={toggle}>
           {!src && <p className="no-audio">No audio for this file: it was made before the editor existed. You can still edit text and times.</p>}
-          <div className="ed-caption">{active ? active.text.split("\n").map((l, i) => <span key={i}>{l}</span>) : null}</div>
+          <div className="ed-caption">
+            {active ? (lit >= 0
+              ? <span>{active.words.map((w, i) => <span key={w.id} className={i === lit ? "lit" : ""}>{w.t}{i < active.words.length - 1 ? " " : ""}</span>)}</span>
+              : active.text.split("\n").map((l, i) => <span key={i}>{l}</span>)) : null}
+          </div>
         </div>
         <audio ref={audio} src={src ?? undefined} preload="auto"
           onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
@@ -326,6 +417,9 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
           <button className="icon" onClick={() => seek(timeRef.current + 5)} disabled={!src} aria-label="Forward 5 seconds" title="L or Shift + Right">+5s</button>
           <span className="tc-big">{fmt(time)} <span className="muted">/ {fmt(total)}</span></span>
           <span className="spacer" />
+          <label className="kara small" title="Light up each word as it's spoken, like the karaoke export">
+            <input type="checkbox" checked={karaoke} onChange={(e) => setKaraoke(e.target.checked)} /> Karaoke preview
+          </label>
           <label className="zoom small">
             <span className="muted">Zoom</span>
             <button className="icon sm" onClick={() => zoom(view * 1.5, time)} aria-label="Zoom out" title="−">−</button>
@@ -340,29 +434,148 @@ export default function Editor({ jobId, user }: { jobId: string; user: User }) {
           </label>
         </div>
         <Timeline cues={cues} time={time} total={total} peaks={peaks} view={view} t0={t0} sel={sel}
-          setT0={setT0} zoom={zoom} onSeek={seek} onSelect={setSel} onTimes={setTimes} />
+          setT0={setT0} zoom={zoom} onSeek={seek} onSelect={setSel} onTimes={setTimes} onShift={shiftCue} readOnly={!canEdit} />
       </section>
 
-      <section className="ed-lines" aria-label="Lines">
+      <section className={`ed-lines ${preparing ? "locked" : ""}`} aria-label="Lines">
         <div className="lines-scroll">
           <ol className="lines">
             {cues.map((c, i) => (
               <CueRow key={c.id} cue={c} n={i + 1} isLast={i === cues.length - 1}
                 active={active?.id === c.id} selected={sel === c.id} follow={playing && active?.id === c.id}
-                onSelect={setSel} onPlay={playCue} onTimes={setTimes} onText={setText} onBlurText={endTyping}
-                onRemove={remove} onAdd={addAfter} onMerge={mergeNext} onSplit={splitAt} timeRef={timeRef} />
+                onSelect={setSel} onPlay={playCue} onTimes={setTimes} onText={setText}
+                onRemove={remove} onAdd={addAfter} onMerge={mergeNext} onSplit={splitAt} timeRef={timeRef} readOnly={!canEdit} />
             ))}
           </ol>
           {cues.length === 0 && <p className="muted pad">No lines. The AI found no speech in this file.</p>}
         </div>
         <div className="lines-foot small">
           <span className="muted">Press <kbd>?</kbd> for keyboard shortcuts</span>
-          <button className="link" onClick={restore}>Restore AI version</button>
+          {canEdit && <button className="link" onClick={restore} disabled={!original.current}>Restore AI version</button>}
         </div>
       </section>
 
-      {help && <Shortcuts onClose={() => setHelp(false)} />}
+      {modal === "share" && canShare && <ShareDialog job={job} onClose={() => setModal(null)} />}
+      {modal === "help" && <Shortcuts onClose={() => setModal(null)} />}
+      {modal === "version" && <NewVersion doc={doc} onClose={() => setModal(null)}
+        onCreate={(n) => { let id = vid; apply((d) => { const r = D.addVersion(d, n); id = r.vid; return r.doc; }); setVid(id); setSel(null); setModal(null); }} />}
+      {modal === "ass" && <AssDialog caps={cues} name={ver.name} onClose={() => setModal(null)} onDownload={(st) => { downloadAss(st); setModal(null); }} />}
     </div>
+  );
+}
+
+const noAccess = (user: User) => `This file was deleted, or it isn't shared with ${user.email}. Ask its owner to share it with this exact email.`;
+
+async function loadOriginal(job: Job): Promise<D.Doc> {
+  try { return JSON.parse(await readText(docPath(job, "doc.orig.json"))) as D.Doc; } catch { /* older file */ }
+  return D.docFromSrt(await readText(job.outputPath!), job.pauseSplit ?? 0.6);
+}
+
+// ---------------------------------------------------------------------------- small menus and dialogs
+function Menu({ label, items }: { label: string; items: { label: string; onClick: () => void }[] }) {
+  const [open, setOpen] = useState(false);
+  const el = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const off = (e: MouseEvent) => { if (!el.current?.contains(e.target as Node)) setOpen(false); };
+    addEventListener("mousedown", off);
+    return () => removeEventListener("mousedown", off);
+  }, [open]);
+  return (
+    <div className="menu" ref={el}>
+      <button className="primary" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {label}
+        <svg viewBox="0 0 12 8" width="10" height="7" aria-hidden><path d="M1 1.5l5 5 5-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
+      </button>
+      {open && <div className="menu-list" role="menu">
+        {items.map((it) => <button key={it.label} role="menuitem" onClick={() => { setOpen(false); it.onClick(); }}>{it.label}</button>)}
+      </div>}
+    </div>
+  );
+}
+
+function NewVersion({ doc, onCreate, onClose }: { doc: D.Doc; onCreate: (n: number) => void; onClose: () => void }) {
+  const [n, setN] = useState(3);
+  const sample = useMemo(() => D.captions({ ...doc, versions: [{ id: "x", name: "", breaks: D.breaksByWords(doc, n) }] }, "x").slice(0, 6), [doc, n]);
+  const exists = doc.versions.some((v) => v.id === `w${n}`);
+  return (
+    <Modal title="New version" onClose={onClose}>
+      <p className="muted small">Up to this many words per caption. Captions still break at sentence ends and pauses, and
+        never leave a single word on its own. Your word edits carry over.</p>
+      <div className="pause-row">
+        <input type="range" min={1} max={10} value={n} onChange={(e) => setN(+e.target.value)} aria-label="Words per caption" />
+        <span className="pause-val">{n} word{n > 1 ? "s" : ""}</span>
+      </div>
+      <ol className="sample">{sample.map((c) => <li key={c.id}><span className="tc">{fmt(c.start)}</span><span>{c.text}</span></li>)}</ol>
+      <div className="actions">
+        <button className="primary" onClick={() => onCreate(n)}>{exists ? "Replace" : "Create"} “{n} word{n > 1 ? "s" : ""}”</button>
+        <button onClick={onClose}>Cancel</button>
+      </div>
+    </Modal>
+  );
+}
+
+const ASS_KEY = "srted.assStyle";
+function AssDialog({ caps, name, onDownload, onClose }: { caps: Cue[]; name: string; onDownload: (s: D.AssStyle) => void; onClose: () => void }) {
+  const [st, setSt] = useState<D.AssStyle>(() => {
+    try { const s = localStorage.getItem(ASS_KEY); if (s) return { ...D.defaultAss(), ...JSON.parse(s) }; } catch { /* private mode */ }
+    return D.defaultAss();
+  });
+  const set = (p: Partial<D.AssStyle>) => setSt((s) => ({ ...s, ...p }));
+  const go = () => { try { localStorage.setItem(ASS_KEY, JSON.stringify(st)); } catch { /* ignore */ } onDownload(st); };
+  const [W, H] = D.FRAMES[st.frame];
+  const sample = caps.find((c) => c.words.length >= 2) ?? caps[0];
+  const words = (sample?.words.map((w) => w.t) ?? ["Your", "subtitles,", "sorted."]).map((t) => (st.upper ? t.toUpperCase() : t));
+  const lit = Math.min(1, words.length - 1);
+  const scale = 300 / Math.max(W, H);
+  const long = caps.some((c) => c.words.length > 4);
+  return (
+    <Modal title={`Karaoke ASS: ${name}`} onClose={onClose}>
+      <p className="muted small">Each word lights up as it's spoken. Plays in VLC, mpv and Aegisub, and ffmpeg can burn it into
+        a video. Premiere, CapCut and YouTube don't read ASS karaoke.{long ? " Tip: a 1 to 3 word version looks best for Reels and Shorts." : ""}</p>
+      <div className="ass-grid">
+        <div className="ass-preview" style={{ aspectRatio: `${W} / ${H}`, justifyContent: st.position === "top" ? "flex-start" : st.position === "middle" ? "center" : "flex-end",
+          paddingBottom: st.position === "lower" ? "25%" : st.position === "bottom" ? "7%" : 0, paddingTop: st.position === "top" ? "7%" : 0 }}>
+          <span style={{ fontFamily: st.font, fontSize: st.size * scale * 1.1, fontWeight: st.bold ? 800 : 400, color: st.text,
+            WebkitTextStroke: `${Math.max(0.5, st.outlineWidth * scale)}px ${st.outline}`, paintOrder: "stroke fill" }}>
+            {words.map((w, i) => <span key={i} style={{ color: st.mode === "fill" ? (i <= lit ? st.highlight : st.text) : i === lit ? st.highlight : st.text }}>{w}{i < words.length - 1 ? " " : ""}</span>)}
+          </span>
+        </div>
+        <div className="ass-form">
+          <label className="field"><span>Frame</span>
+            <select value={st.frame} onChange={(e) => { const f = e.target.value as D.AssStyle["frame"]; set({ frame: f, size: D.defaultAss(f).size, position: D.defaultAss(f).position }); }}>
+              <option value="9:16">Vertical 9:16 (Reels, Shorts)</option><option value="16:9">Landscape 16:9</option><option value="1:1">Square 1:1</option>
+            </select></label>
+          <label className="field"><span>Highlight</span>
+            <select value={st.mode} onChange={(e) => set({ mode: e.target.value as D.AssStyle["mode"] })}>
+              <option value="word">Only the word being spoken</option><option value="fill">Words stay lit once spoken</option>
+            </select></label>
+          <label className="field"><span>Position</span>
+            <select value={st.position} onChange={(e) => set({ position: e.target.value as D.AssStyle["position"] })}>
+              <option value="lower">Lower third</option><option value="bottom">Bottom</option><option value="middle">Middle</option><option value="top">Top</option>
+            </select></label>
+          <label className="field"><span>Font</span>
+            <select value={st.font} onChange={(e) => set({ font: e.target.value })}>
+              {["Arial", "Helvetica", "Montserrat", "Poppins", "Roboto", "Impact", "Verdana"].map((f) => <option key={f}>{f}</option>)}
+            </select></label>
+          <label className="field"><span>Size: {st.size}</span>
+            <input type="range" min={28} max={160} value={st.size} onChange={(e) => set({ size: +e.target.value })} /></label>
+          <div className="colours">
+            <label>Text <input type="color" value={st.text} onChange={(e) => set({ text: e.target.value })} /></label>
+            <label>Highlight <input type="color" value={st.highlight} onChange={(e) => set({ highlight: e.target.value })} /></label>
+            <label>Outline <input type="color" value={st.outline} onChange={(e) => set({ outline: e.target.value })} /></label>
+          </div>
+          <label className="field"><span>Outline: {st.outlineWidth}</span>
+            <input type="range" min={0} max={10} value={st.outlineWidth} onChange={(e) => set({ outlineWidth: +e.target.value })} /></label>
+          <div className="checks">
+            <label><input type="checkbox" checked={st.bold} onChange={(e) => set({ bold: e.target.checked })} /> Bold</label>
+            <label><input type="checkbox" checked={st.upper} onChange={(e) => set({ upper: e.target.checked })} /> ALL CAPS</label>
+          </div>
+        </div>
+      </div>
+      <p className="muted small">The font must be installed on the computer that plays or burns the file.</p>
+      <div className="actions"><button className="primary" onClick={go}>Download .ass</button><button onClick={onClose}>Cancel</button></div>
+    </Modal>
   );
 }
 
@@ -421,9 +634,9 @@ function SeekBar({ total, time, cues, onSeek }: { total: number; time: number; c
 type RowProps = {
   cue: Cue; n: number; isLast: boolean; active: boolean; selected: boolean; follow: boolean;
   onSelect: (id: number) => void; onPlay: (id: number) => void;
-  onTimes: (id: number, s: number, e: number) => void; onText: (id: number, t: string) => void; onBlurText: () => void;
+  onTimes: (id: number, s: number, e: number) => void; onText: (id: number, t: string) => void;
   onRemove: (id: number) => void; onAdd: (id: number) => void; onMerge: (id: number) => void; onSplit: (id: number) => void;
-  timeRef: React.MutableRefObject<number>;
+  timeRef: React.MutableRefObject<number>; readOnly: boolean;
 };
 const CueRow = memo(function CueRow(p: RowProps) {
   const el = useRef<HTMLLIElement>(null);
@@ -438,17 +651,17 @@ const CueRow = memo(function CueRow(p: RowProps) {
         <svg className="n-play" viewBox="0 0 24 24" width="12" height="12" aria-hidden><path d="M8 5v14l11-7z" fill="currentColor" /></svg>
       </button>
       <span className="times">
-        <TimeInput label="Start" value={c.start} onChange={(v) => p.onTimes(c.id, v, c.end)} onUseNow={() => p.onTimes(c.id, p.timeRef.current, c.end)} />
-        <TimeInput label="End" value={c.end} onChange={(v) => p.onTimes(c.id, c.start, v)} onUseNow={() => p.onTimes(c.id, c.start, p.timeRef.current)} />
+        <TimeInput readOnly={p.readOnly} label="Start" value={c.start} onChange={(v) => p.onTimes(c.id, v, c.end)} onUseNow={() => p.onTimes(c.id, p.timeRef.current, c.end)} />
+        <TimeInput readOnly={p.readOnly} label="End" value={c.end} onChange={(v) => p.onTimes(c.id, c.start, v)} onUseNow={() => p.onTimes(c.id, c.start, p.timeRef.current)} />
         <span className="len muted">{(c.end - c.start).toFixed(1)}s</span>
       </span>
-      <AutoText value={c.text} onChange={(t) => p.onText(c.id, t)} onBlur={p.onBlurText} label={`Line ${p.n} text`} />
-      <span className="line-tools">
+      <AutoText readOnly={p.readOnly} value={c.text} onCommit={(t) => p.onText(c.id, t)} label={`Line ${p.n} text`} />
+      {!p.readOnly && <span className="line-tools">
         <Tool label="Split at playhead (S)" onClick={() => p.onSplit(c.id)} d="M12 3v18M5 8l-3 4 3 4M19 8l3 4-3 4" />
         {!p.isLast && <Tool label="Join with next line (M)" onClick={() => p.onMerge(c.id)} d="M12 4v7m0 0-3-3m3 3 3-3M12 20v-7m0 0-3 3m3-3 3 3M4 12h16" />}
         <Tool label="Add a line after (N)" onClick={() => p.onAdd(c.id)} d="M12 5v14M5 12h14" />
         <Tool label="Delete line (Delete)" onClick={() => p.onRemove(c.id)} d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13" danger />
-      </span>
+      </span>}
     </li>
   );
 });
@@ -463,7 +676,7 @@ function Tool({ label, onClick, d, danger }: { label: string; onClick: () => voi
   );
 }
 
-function TimeInput({ label, value, onChange, onUseNow }: { label: string; value: number; onChange: (v: number) => void; onUseNow: () => void }) {
+function TimeInput({ label, value, onChange, onUseNow, readOnly }: { readOnly: boolean; label: string; value: number; onChange: (v: number) => void; onUseNow: () => void }) {
   const [txt, setTxt] = useState(fmt(value));
   const [bad, setBad] = useState(false);
   useEffect(() => { setTxt(fmt(value)); setBad(false); }, [value]);
@@ -474,26 +687,32 @@ function TimeInput({ label, value, onChange, onUseNow }: { label: string; value:
   };
   return (
     <span className={`tin ${bad ? "bad" : ""}`}>
-      <input aria-label={`${label} time`} value={txt} inputMode="decimal" spellCheck={false}
+      <input aria-label={`${label} time`} readOnly={readOnly} value={txt} inputMode="decimal" spellCheck={false}
         onChange={(e) => { setTxt(e.target.value); setBad(false); }} onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === "Enter") { e.currentTarget.blur(); }
           if (e.key === "Escape") { setTxt(fmt(value)); setBad(false); }
-          if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); onChange(value + (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 1 : 0.1)); }
+          if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); if (!readOnly) onChange(value + (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 1 : 0.1)); }
         }} />
-      <button className="now" onClick={(e) => { e.stopPropagation(); onUseNow(); }} title={`Set ${label.toLowerCase()} to the playhead (${label === "Start" ? "[" : "]"})`}
+      {!readOnly && <button className="now" onClick={(e) => { e.stopPropagation(); onUseNow(); }} title={`Set ${label.toLowerCase()} to the playhead (${label === "Start" ? "[" : "]"})`}
         aria-label={`Set ${label.toLowerCase()} to the playhead`}>
         <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden><path d="M12 3v18M8 3h8" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
-      </button>
+      </button>}
     </span>
   );
 }
 
-function AutoText({ value, onChange, onBlur, label }: { value: string; onChange: (v: string) => void; onBlur: () => void; label: string }) {
+/** Typing stays local; the words update when you leave the line (so word ids and timings don't churn per keystroke). */
+function AutoText({ value, onCommit, label, readOnly }: { readOnly: boolean; value: string; onCommit: (v: string) => void; label: string }) {
   const el = useRef<HTMLTextAreaElement>(null);
-  useLayoutEffect(() => { const t = el.current; if (t) { t.style.height = "0"; t.style.height = t.scrollHeight + "px"; } }, [value]);
-  return <textarea ref={el} rows={1} value={value} aria-label={label} placeholder="Type what's said" spellCheck
-    onChange={(e) => onChange(e.target.value)} onBlur={onBlur} />;
+  const [txt, setTxt] = useState(value);
+  const focused = useRef(false);
+  useEffect(() => { if (!focused.current) setTxt(value); }, [value]);
+  useLayoutEffect(() => { const t = el.current; if (t) { t.style.height = "0"; t.style.height = t.scrollHeight + "px"; } }, [txt]);
+  return <textarea ref={el} rows={1} readOnly={readOnly} value={txt} aria-label={label} placeholder="Type what's said" spellCheck
+    onFocus={() => { focused.current = true; }}
+    onChange={(e) => setTxt(e.target.value.replace(/\n/g, " "))}
+    onBlur={() => { focused.current = false; if (txt.trim() !== value.trim()) onCommit(txt); }} />;
 }
 
 // ---------------------------------------------------------------------------- timeline
@@ -501,6 +720,7 @@ type TLProps = {
   cues: Cue[]; time: number; total: number; peaks: Float32Array | null; view: number; t0: number; sel: number | null;
   setT0: (t: number) => void; zoom: (v: number, around?: number) => void; onSeek: (t: number) => void; onSelect: (id: number) => void;
   onTimes: (id: number, s: number, e: number, record?: boolean) => void;
+  onShift: (id: number, dt: number, record?: boolean) => void; readOnly: boolean;
 };
 function Timeline(p: TLProps) {
   const box = useRef<HTMLDivElement>(null);
@@ -560,17 +780,15 @@ function Timeline(p: TLProps) {
 
   function onBlkDown(e: React.PointerEvent, c: Cue, mode: "move" | "start" | "end") {
     e.stopPropagation(); p.onSelect(c.id);
-    if (mode === "move" && !e.altKey) { scrub(e); return; }
+    if (p.readOnly || (mode === "move" && !e.altKey)) { scrub(e); return; }
     const x0 = e.clientX; let first = true;
     const el = e.currentTarget as HTMLElement; capture(el, e.pointerId);
     const move = (m: PointerEvent) => {
       if (first && Math.abs(m.clientX - x0) < 2) return;
       const dt = (m.clientX - x0) / pps;
-      if (mode === "move") { // keep the length; stop at the neighbours
-        const cs = live.current.cues, i = cs.findIndex((x) => x.id === c.id);
-        const lo = i > 0 ? cs[i - 1].end + GAP : 0, hi = i < cs.length - 1 ? cs[i + 1].start - GAP : Infinity, len = c.end - c.start;
-        const ns = Math.max(lo, Math.min(c.start + dt, hi - len));
-        p.onTimes(c.id, ns, ns + len, first);
+      if (mode === "move") { // move every word in the line; stops at the neighbours
+        const cur = live.current.cues.find((x) => x.id === c.id);
+        if (cur) p.onShift(c.id, c.start + dt - cur.start, first);
       } else p.onTimes(c.id, mode === "start" ? c.start + dt : c.start, mode === "end" ? c.end + dt : c.end, first);
       first = false;
     };

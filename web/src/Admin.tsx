@@ -18,13 +18,14 @@ export default function Admin() {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [err, setErr] = useState("");
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [max, setMax] = useState(30);
   const reload = () => getConfig().then(setCfg).catch((e) => setErr(e.message));
 
   useEffect(() => { reload(); }, []);
   useEffect(() => {
-    const q = query(collection(db, "jobs"), orderBy("createdAt", "desc"), limit(30));
-    return onSnapshot(q, (s) => setJobs(s.docs.map((d) => ({ id: d.id, ...d.data() }) as Job)));
-  }, []);
+    const q = query(collection(db, "jobs"), orderBy("createdAt", "desc"), limit(max));
+    return onSnapshot(q, (s) => setJobs(s.docs.map((d) => ({ id: d.id, ...d.data() }) as Job)), (e) => setErr(e.message));
+  }, [max]);
 
   return (
     <div className="admin">
@@ -39,15 +40,16 @@ export default function Admin() {
           {cfg ? <>
             <ListCard title="Approved people" hint="These Google accounts can upload files and download subtitles."
               list="allowlist" emails={cfg.allowlist} onChange={reload} />
-            <ListCard title="Admins" hint="Admins can open this page, change the key and models, and approve people."
+            <ListCard title="Admins" hint="Admins can open, edit, share and delete everyone's files, change the key and models, and approve people."
               list="admins" emails={cfg.admins} onChange={reload} />
           </> : <div className="card skeleton"><div /><div /></div>}
         </div>
       </div>
       <section className="admin-jobs">
-        <div className="queue-head"><h2 className="pane-title sm">Recent files from everyone</h2></div>
+        <div className="queue-head"><h2 className="pane-title sm">Files from everyone</h2></div>
         {jobs.length === 0 ? <div className="card"><p className="muted">No files yet.</p></div>
           : <ul className="jobs">{jobs.map((j) => <JobRow key={j.id} job={j} showEmail />)}</ul>}
+        {jobs.length >= max && <div className="actions"><button onClick={() => setMax(max + 30)}>Show older files</button></div>}
       </section>
     </div>
   );

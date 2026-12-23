@@ -60,3 +60,11 @@ Lines longer than 42 characters wrap onto two lines at the space nearest the mid
 
 `worker/Dockerfile`: `python:3.11-slim` + ffmpeg, CPU-only torch/torchaudio 2.5.1, and the 1.2 GB MMS model baked
 in at build time (`TORCH_HOME=/models`) so jobs don't download it. Only `pipeline.py` and `main.py` are copied in.
+
+## Word document
+
+`run()` returns `(srt, report, doc)`. `doc` holds every word with its start and end plus the caption breaks of each
+version; `main.py` saves it as `doc.json` and `doc.orig.json`. The browser side is `web/src/doc.ts`.
+Translated text has no real word times, so they are spread by word length and marked `approx`.
+
+`MODE=words` (set by `prepareWords`) skips transcription and re-times an existing file's words from `audio.mp3`.

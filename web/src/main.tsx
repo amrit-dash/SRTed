@@ -36,7 +36,7 @@ function App() {
           SRTed</a>
         <nav>
           <ThemeSwitch />
-          {access?.approved && (
+          {access && (
             <a href="/" onClick={link} className={!isAdmin ? "on" : ""} aria-current={!isAdmin ? "page" : undefined}>Subtitles</a>
           )}
           {access?.admin && <a href="/admin" onClick={link} className={isAdmin ? "on" : ""} aria-current={isAdmin ? "page" : undefined}>Admin</a>}
@@ -54,9 +54,8 @@ function App() {
           : !access ? <Skeleton />
           : isAdmin ? (access.admin ? <Suspense fallback={<Skeleton />}><Admin /></Suspense>
             : <Notice title="Admins only" text="Your account can't open this page." />)
-          : !access.approved ? <Notice title="Waiting for approval" text={`Ask the admin to approve ${user.email}. Reload this page once you're in.`} />
-          : editId ? <Suspense fallback={<Skeleton />}><Editor jobId={editId} user={user} /></Suspense>
-          : <Home user={user} />}
+          : editId ? <Suspense fallback={<Skeleton />}><Editor jobId={editId} user={user} admin={access.admin} /></Suspense>
+          : <Home user={user} approved={access.approved} />}
       </main>
     </div>
   );
@@ -140,10 +139,11 @@ function Skeleton() {
 
 // Local-only screenshots of signed-in screens: ?preview, ?preview=admin, ?preview=signin
 const preview = import.meta.env.DEV && new URLSearchParams(location.search).get("preview");
+const fake = { uid: "preview", email: "preview@example.com" } as User;
 createRoot(document.getElementById("root")!).render(
   <StrictMode>{preview !== false && preview !== null ? (
     <div className="shell"><header className="top"><a className="brand"><img src="/icon.svg" alt="" width="28" height="28" />SRTed</a><nav><ThemeSwitch /></nav></header>
-      <main><Suspense fallback={null}>{preview === "admin" ? <Admin /> : preview === "signin" ? <SignIn /> : preview === "editor" ? <Editor jobId="demo" user={{ uid: "preview" } as User} />
-        : <Home user={{ uid: "preview" } as User} />}</Suspense></main></div>
+      <main><Suspense fallback={null}>{preview === "admin" ? <Admin /> : preview === "signin" ? <SignIn /> : preview === "shared" ? <Home user={fake} approved={false} /> : preview === "viewer" ? <Editor jobId="demo-view" user={fake} /> : preview === "editor" ? <Editor jobId="demo" user={fake} />
+        : <Home user={fake} />}</Suspense></main></div>
   ) : <App />}</StrictMode>,
 );

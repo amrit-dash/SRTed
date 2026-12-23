@@ -4,6 +4,8 @@ import { collection, doc, limit, onSnapshot, orderBy, query, where } from "fireb
 import { getBlob, ref, uploadBytesResumable } from "firebase/storage";
 import { call, db, Job, LANGS, MODEL_FALLBACK, ModelSettings, Output, OUTPUTS, storage } from "./firebase";
 import { link } from "./nav";
+import { captions, Doc, toSrt } from "./doc";
+import { roleOf, ShareDialog, ShareIcon, shareJob } from "./Share";
 
 const TYPES: Record<string, string> = {
   wav: "audio/wav", mp3: "audio/mpeg", m4a: "audio/mp4", m4b: "audio/mp4", aac: "audio/aac", ogg: "audio/ogg",
@@ -44,10 +46,15 @@ export function stepsFor(output: Output, stt: string, tr: string, lang?: string)
 export const editedPath = (job: Job) => `outputs/${job.uid}/${job.id}/edited.srt`;
 
 export async function downloadSrt(job: Job) {
-  let blob: Blob;
-  try { blob = await getBlob(ref(storage, editedPath(job))); } // the user's edits win
-  catch { blob = await getBlob(ref(storage, job.outputPath!)); }
-  saveBlob(blob, job.outputPath!.split("/").pop()!);
+  let text: string;
+  try { // the word document (with every edit) wins, then an older edited SRT, then the original
+    const d = JSON.parse(await (await getBlob(ref(storage, `outputs/${job.uid}/${job.id}/doc.json`))).text()) as Doc;
+    text = toSrt(captions(d, "sentences"));
+  } catch {
+    try { text = await (await getBlob(ref(storage, editedPath(job)))).text(); }
+    catch { text = await (await getBlob(ref(storage, job.outputPath!))).text(); }
+  }
+  saveBlob(new Blob([text], { type: "application/x-subrip" }), job.outputPath!.split("/").pop()!);
 }
 export function saveBlob(blob: Blob, name: string) {
   const a = document.createElement("a");
@@ -57,7 +64,42 @@ export function saveBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-export default function Home({ user }: { user: User }) {
+/** Files other people shared with this account, live. null while loading. */
+function useShared(user: User) {
+  const [shared, setShared] = useState<Job[] | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    if (import.meta.env.DEV && user.uid === "preview") return setShared(DEMO_SHARED); // local screenshots only
+    const q = query(collection(db, "jobs"), where("sharedWith", "array-contains", user.email!.toLowerCase()), orderBy("createdAt", "desc"), limit(50));
+    return onSnapshot(q, (s) => setShared(s.docs.map((d) => ({ id: d.id, ...d.data() }) as Job)), (e) => { setErr(e.message); setShared([]); });
+  }, [user.uid, user.email]);
+  return { shared, err };
+}
+
+function SharedList({ jobs, user }: { jobs: Job[]; user: User }) {
+  return (
+    <>
+      <div className="queue-head"><h1 className="pane-title">Shared with you</h1><span className="muted small">{jobs.length} total</span></div>
+      <ul className="jobs">{jobs.map((j) => <JobRow key={j.id} job={j} user={user} />)}</ul>
+    </>
+  );
+}
+
+export default function Home({ user, approved = true }: { user: User; approved?: boolean }) {
+  const { shared, err } = useShared(user);
+  if (approved) return <Workspace user={user} shared={shared ?? []} sharedErr={err} />;
+  // No upload rights: only what's been shared with them.
+  if (shared === null) return <div className="card skeleton" aria-busy="true"><div /><div /><div /></div>;
+  if (!shared.length) return (
+    <section className="card notice"><h2>Nothing shared with you yet</h2>
+      <p className="muted">You're signed in as {user.email}. Ask the person to share their file with this exact email and it
+        appears here. To upload your own files, ask the admin to approve you, then reload.</p>
+      {err && <p className="error small">{err}</p>}</section>
+  );
+  return <section className="queue only-shared"><SharedList jobs={shared} user={user} /></section>;
+}
+
+function Workspace({ user, shared, sharedErr }: { user: User; shared: Job[]; sharedErr: string }) {
   const [file, setFile] = useState<File | null>(null);
   const [output, setOutput] = useState<Output>("hinglish");
   const [lang, setLang] = useState("hi-IN");
@@ -243,7 +285,9 @@ export default function Home({ user }: { user: User }) {
         </div>
         {jobs === null ? <div className="card skeleton"><div /><div /><div /></div>
           : jobs.length === 0 ? <Empty />
-          : <ul className="jobs">{jobs.map((j) => <JobRow key={j.id} job={j} />)}</ul>}
+          : <ul className="jobs">{jobs.map((j) => <JobRow key={j.id} job={j} user={user} />)}</ul>}
+        {sharedErr && <p className="error small" role="alert">Couldn't load files shared with you: {sharedErr}</p>}
+        {shared.length > 0 && <div className="shared-block"><SharedList jobs={shared} user={user} /></div>}
       </section>
     </div>
   );
@@ -292,7 +336,22 @@ export function ModelSelect(p: {
   );
 }
 
-export function JobRow({ job, showEmail }: { job: Job; showEmail?: boolean }) {
+/** The worker writes updatedAt every minute. If it goes quiet for 10 minutes, the worker was killed
+ *  (for example it ran out of memory) and can't report that itself, so show the file as stopped. */
+const STALL_MS = 10 * 60 * 1000;
+function withStall(job: Job): Job {
+  if (job.status === "done" || job.status === "error") return job;
+  const beat = (job.updatedAt ?? job.startedAt ?? job.createdAt)?.toDate().getTime();
+  if (!beat || Date.now() - beat < STALL_MS) return job;
+  return { ...job, status: "error", error: "Processing stopped unexpectedly (the server ran out of memory or was restarted). Delete this file and upload it again." };
+}
+
+/** user: the person looking at the row (home page). showEmail: admin page, with full control over everyone's files. */
+export function JobRow({ job: raw, showEmail, user }: { job: Job; showEmail?: boolean; user?: User }) {
+  const job = withStall(raw);
+  const role = user ? roleOf(job, user) : "owner";
+  const mine = role === "owner";
+  const [sharing, setSharing] = useState(false);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const label = OUTPUTS.find((o) => o.id === job.output)?.title ?? job.output;
@@ -314,7 +373,21 @@ export function JobRow({ job, showEmail }: { job: Job; showEmail?: boolean }) {
     try { await deleteJob({ jobId: job.id }); } // the list updates itself when the document goes
     catch (e: any) { setDelErr(e?.message ?? String(e)); setDeleting(false); }
   }
-  const trash = !active && (
+  async function leave() {
+    if (!confirm(`Remove "${job.fileName}" from your list? ${job.email} can share it with you again.`)) return;
+    setDeleting(true); setDelErr("");
+    try { await shareJob({ jobId: job.id, email: user!.email!, role: null }); }
+    catch (e: any) { setDelErr(e?.message ?? String(e)); setDeleting(false); }
+  }
+  const people = job.sharedWith?.length ?? 0;
+  const share = mine && (
+    <button className="icon ghost" onClick={() => setSharing(true)} title={people ? `Shared with ${people}` : "Share"} aria-label={`Share ${job.fileName}`}>
+      <ShareIcon />
+    </button>
+  );
+  const trash = !mine ? (
+    <button className="icon ghost" onClick={leave} disabled={deleting} title="Remove from my list" aria-label={`Remove ${job.fileName} from my list`}>✕</button>
+  ) : !active && (
     <button className="icon ghost" onClick={remove} disabled={deleting} title="Delete this file" aria-label={`Delete ${job.fileName}`}>
       <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6" fill="none"
         stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
@@ -329,20 +402,22 @@ export function JobRow({ job, showEmail }: { job: Job; showEmail?: boolean }) {
           <span className="muted small">
             {label}{job.output === "native" ? ` (${langName(job.language)})` : ""}
             {showEmail ? ` for ${job.email}` : ""}
+            {!mine ? `, from ${job.email}, ${role === "edit" ? "can edit" : "view only"}` : ""}
             {job.createdAt ? `, ${ago(job.createdAt.toDate())}` : ""}
+            {mine && people > 0 ? `, shared with ${people}` : ""}
           </span>
         </div>
         {job.status === "done" ? (
-          <div className="job-actions">{showEmail ? trash : <>
+          <div className="job-actions">
             <a className="btn" href={`/edit/${job.id}`} onClick={link}>
               <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"
                 fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /></svg>
-              Play and edit</a>
+              {role === "view" ? "Play" : "Play and edit"}</a>
             <button className="primary" onClick={download} disabled={busy}>
               <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5M4 19h16"
                 fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
               {busy ? "Downloading…" : "Download SRT"}</button>
-            {trash}</>}
+            {share}{trash}
           </div>
         ) : job.status === "error" ? <div className="job-actions"><span className="badge bad">Failed</span>{trash}</div>
           : <span className="pct-big" aria-label={`${Math.round(p)} percent`}>{Math.round(p)}<small>%</small></span>}
@@ -365,6 +440,7 @@ export function JobRow({ job, showEmail }: { job: Job; showEmail?: boolean }) {
 
       {job.status === "error" && <p className="error small">{job.error}</p>}
       {delErr && <p className="error small" role="alert">{delErr}</p>}
+      {sharing && <ShareDialog job={raw} onClose={() => setSharing(false)} />}
       {r && (
         <div className="report small">
           <span><b>{r.subtitles}</b> lines</span>
@@ -413,12 +489,12 @@ function ago(d: Date) {
 
 const ts = (minAgo: number) => ({ toDate: () => new Date(Date.now() - minAgo * 60000) });
 const DEMO_JOBS: Job[] = import.meta.env.DEV ? [
-  { id: "a", uid: "p", email: "", fileName: "output.wav", output: "hinglish", sttModel: "saaras:v3", status: "running", stage: "transcribing", progress: 34, createdAt: ts(1) },
-  { id: "b", uid: "p", email: "", fileName: "Standup set, Bengaluru.mp4", output: "english", sttModel: "saaras:v3", translateModel: "mayura:v1", status: "running", stage: "aligning", progress: 68, createdAt: ts(6) },
-  { id: "c", uid: "p", email: "", fileName: "Aman Final Draft.mp4", output: "hinglish", sttModel: "saaras:v3", status: "done", progress: 100, outputPath: "x", createdAt: ts(40),
+  { id: "a", uid: "preview", email: "", fileName: "output.wav", output: "hinglish", sttModel: "saaras:v3", status: "running", stage: "transcribing", progress: 34, createdAt: ts(1) },
+  { id: "b", uid: "preview", email: "", fileName: "Standup set, Bengaluru.mp4", output: "english", sttModel: "saaras:v3", translateModel: "mayura:v1", status: "running", stage: "aligning", progress: 68, createdAt: ts(6) },
+  { id: "c", uid: "preview", sharedWith: ["one@example.com", "two@example.com"], editors: ["one@example.com"], email: "", fileName: "Aman Final Draft.mp4", output: "hinglish", sttModel: "saaras:v3", status: "done", progress: 100, outputPath: "x", createdAt: ts(40),
     report: { subtitles: 247, duration: 690, on_screen: 410, checked: 31, removed: 1, spot_check: 0.96, pauseSplit: 0.6,
       review: [{ start: 312, text: "Kya hai?", action: "flag", heard_around: "Bhai! Really!" }] } },
-  { id: "d", uid: "p", email: "", fileName: "podcast-ep12.m4a", output: "native", language: "ta-IN", sttModel: "saarika:v2.5", status: "error", stage: "transcribing", error: "Sarvam rejected the API key.", createdAt: ts(300) },
+  { id: "d", uid: "preview", email: "", fileName: "podcast-ep12.m4a", output: "native", language: "ta-IN", sttModel: "saarika:v2.5", status: "error", stage: "transcribing", error: "Sarvam rejected the API key.", createdAt: ts(300) },
 ] : [];
 const DEMO_MODELS: ModelSettings = {
   stt: [{ id: "saarika:v2.5", available: true }, { id: "saaras:v3", available: true },
@@ -427,3 +503,7 @@ const DEMO_MODELS: ModelSettings = {
   translate: [{ id: "mayura:v1", available: true }, { id: "sarvam-translate:v1", available: false, reason: "source_language_code 'auto' is not supported for this model; pass a language code." }],
   defaults: { stt: "saaras:v3", translate: "mayura:v1" },
 };
+const DEMO_SHARED: Job[] = import.meta.env.DEV ? [
+  { ...DEMO_JOBS[2], id: "s1", uid: "other", email: "friend@example.com", fileName: "Open mic, Lucknow.mp3", editors: ["preview@example.com"], sharedWith: ["preview@example.com"] },
+  { ...DEMO_JOBS[2], id: "s2", uid: "other", email: "friend@example.com", fileName: "Podcast cut.mp3", sharedWith: ["preview@example.com"] },
+] : [];

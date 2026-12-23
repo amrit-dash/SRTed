@@ -222,43 +222,71 @@ class Aligner:
         self.tok = bundle.get_tokenizer()
         self.aligner = bundle.get_aligner()
 
+    def word_spans(self, audio: torch.Tensor, a: float, b: float, words):
+        """Time (start, end, score) of each display word, found in audio[a-pad : b+pad].
+        Words with no sounds of their own (pure punctuation) get a zero-length span at the previous word's end."""
+        dur = audio.size(1) / SR
+        flat, owner = [], []
+        for j, w in enumerate(words):
+            for x in _norm(w):
+                flat.append(x)
+                owner.append(j)
+        if not flat:
+            return [(a, a, 0.0)] * len(words)
+        s0, s1 = max(0.0, a - ALIGN_PAD), min(dur, b + ALIGN_PAD)
+        clip = audio[:, int(s0 * SR):int(s1 * SR)]
+        with torch.inference_mode():
+            em, _ = self.model(clip)
+            spans = self.aligner(em[0], self.tok(flat))
+        ratio = clip.size(1) / em.size(1) / SR
+        acc = {}
+        for tok, j, sp in zip(flat, owner, spans):
+            st, en = s0 + sp[0].start * ratio, s0 + sp[-1].end * ratio
+            cap = 0.09 * len(tok) + 0.3  # stop a word stretching across laughter / pauses
+            if en - st > cap:
+                mid = s0 + sp[len(sp) // 2].start * ratio
+                st, en = max(st, mid - cap / 2), min(en, mid + cap / 2)
+            sc = sum(x.score * len(x) for x in sp) / sum(len(x) for x in sp)
+            if j in acc:
+                p0, p1, ps, pn = acc[j]
+                acc[j] = (min(p0, st), max(p1, en), ps + sc, pn + 1)
+            else:
+                acc[j] = (st, en, sc, 1)
+        out, last = [], a
+        for j in range(len(words)):
+            if j in acc:
+                st, en, sc, n = acc[j]
+                out.append((st, en, sc / n))
+                last = en
+            else:
+                out.append((last, last, 0.0))
+        return out
+
     def align(self, audio: torch.Tensor, segs_text, progress=None, pause=PAUSE_SPLIT):
-        """segs_text: [(start, end, text)] -> [{start, end, text, score}] one per sentence unit.
-        pause > 0: also end a line wherever the speaker stops for at least `pause` seconds mid-sentence."""
+        """segs_text: [(start, end, text)] -> [{start, end, text, score, words}] one per sentence unit,
+        words = [[word, start, end], ...]. pause > 0: also end a line wherever the speaker stops for at
+        least `pause` seconds mid-sentence."""
         dur = audio.size(1) / SR
         subs = []
         for n, (a, b, text) in enumerate(segs_text):
             units = split_units(text)
-            flat, owner, word_of = [], [], []  # token -> unit index, token -> (unit, word index)
+            allw, unit_of = [], []
             for k, u in enumerate(units):
-                for j, w in enumerate(u.split()):
-                    for x in _norm(w):
-                        flat.append(x)
-                        owner.append(k)
-                        word_of.append((k, j))
-            if not flat:
+                for w in u.split():
+                    allw.append(w)
+                    unit_of.append(k)
+            if not allw or not any(_norm(w) for w in allw):
                 continue
-            s0, s1 = max(0.0, a - ALIGN_PAD), min(dur, b + ALIGN_PAD)
-            clip = audio[:, int(s0 * SR):int(s1 * SR)]
-            with torch.inference_mode():
-                em, _ = self.model(clip)
-                spans = self.aligner(em[0], self.tok(flat))
-            ratio = clip.size(1) / em.size(1) / SR
-            wt = []
-            for w, sp in zip(flat, spans):
-                st, en = s0 + sp[0].start * ratio, s0 + sp[-1].end * ratio
-                cap = 0.09 * len(w) + 0.3  # stop a word stretching across laughter / pauses
-                if en - st > cap:
-                    mid = s0 + sp[len(sp) // 2].start * ratio
-                    st, en = max(st, mid - cap / 2), min(en, mid + cap / 2)
-                wt.append((st, en, sum(x.score * len(x) for x in sp) / sum(len(x) for x in sp)))
-            for k, u in enumerate(units):
-                idx = [i for i, o in enumerate(owner) if o == k]
+            spans = self.word_spans(audio, a, b, allw)
+            for k in range(len(units)):
+                idx = [j for j, o in enumerate(unit_of) if o == k]
                 if not idx:
                     continue
-                for piece, pidx in split_on_pauses(u, idx, word_of, wt, pause):
-                    subs.append({"start": wt[pidx[0]][0], "end": wt[pidx[-1]][1], "text": piece,
-                                 "score": sum(wt[i][2] for i in pidx) / len(pidx)})
+                for piece in split_on_pauses([allw[j] for j in idx], [spans[j] for j in idx], pause):
+                    ws = [[w, st, en] for w, (st, en, _) in piece]
+                    scores = [sc for _, (_, _, sc) in piece if sc > 0] or [0.0]
+                    subs.append({"start": ws[0][1], "end": ws[-1][2], "text": " ".join(w[0] for w in ws),
+                                 "score": sum(scores) / len(scores), "words": ws})
             if progress and n % 10 == 0:
                 progress(n / len(segs_text))
         subs.sort(key=lambda s: s["start"])
@@ -266,39 +294,40 @@ class Aligner:
         return subs
 
 
-def split_on_pauses(text, idx, word_of, wt, pause):
+def split_on_pauses(words, spans, pause):
     """Cut one sentence where the speaker goes quiet (laughter, a beat, silence) for >= pause seconds.
-    Returns [(text, token indices)]. Words with no sound tokens (pure punctuation) stay with the word before."""
-    words = text.split()
-    if pause <= 0 or len(words) < 2:
-        return [(text, idx)]
-    # time span of each spoken word in this sentence
-    span = {}
-    for i in idx:
-        j = word_of[i][1]
-        a, b = span.get(j, (wt[i][0], wt[i][1]))
-        span[j] = (min(a, wt[i][0]), max(b, wt[i][1]))
-    spoken = sorted(span)
-    cuts = [spoken[n + 1] for n in range(len(spoken) - 1) if span[spoken[n + 1]][0] - span[spoken[n]][1] >= pause]
-    if not cuts:
-        return [(text, idx)]
-    out, bounds = [], [0] + cuts + [len(words)]
-    for a, b in zip(bounds, bounds[1:]):
-        piece = " ".join(words[a:b]).strip().rstrip(",;:-–—").strip()
-        pidx = [i for i in idx if a <= word_of[i][1] < b]
-        if piece and pidx:
-            out.append((piece, pidx))
-    # a lone word cut off by a pause ("I ... am a slang") joins the next piece, unless it's a sentence of its own ("Bhai!")
+    words: display words; spans: (start, end, score) per word. Returns pieces: [[(word, span), ...], ...]."""
+    items = list(zip(words, spans))
+    if pause <= 0 or len(items) < 2:
+        return [items]
+    pieces, cur = [], [items[0]]
+    for prev, it in zip(items, items[1:]):
+        spoken = it[1][1] > it[1][0]  # words with no sound of their own never start a new line
+        if spoken and it[1][0] - prev[1][1] >= pause:
+            pieces.append(cur)
+            cur = []
+        cur.append(it)
+    pieces.append(cur)
+    if len(pieces) == 1:
+        return pieces
+
+    def lone(p):  # a single word with no sentence end: "I ... am a slang" -> keep "I" with the next part
+        return len(p) == 1 and not re.search(r"[.?!]$", p[0][0])
     merged = []
-    for piece, pidx in out:
-        if merged and len(merged[-1][0].split()) == 1 and not re.search(r"[.?!]$", merged[-1][0]):
-            prev, pi = merged.pop()
-            piece, pidx = f"{prev} {piece}", pi + pidx
-        merged.append((piece, pidx))
-    if len(merged) > 1 and len(merged[-1][0].split()) == 1 and not re.search(r"[.?!]$", merged[-1][0]):
-        last, li = merged.pop()
-        merged[-1] = (f"{merged[-1][0]} {last}", merged[-1][1] + li)
-    return [(p[0].upper() + p[1:], i) for p, i in merged] or [(text, idx)]
+    for p in pieces:
+        if merged and lone(merged[-1]):
+            p = merged.pop() + p
+        merged.append(p)
+    if len(merged) > 1 and lone(merged[-1]):
+        last = merged.pop()
+        merged[-1] = merged[-1] + last
+    out = []
+    for p in merged:  # tidy the cut: no dangling comma at the end, capital at the start
+        p = [list(x) for x in p]
+        p[-1][0] = p[-1][0].rstrip(",;:-–—") or p[-1][0]
+        p[0][0] = p[0][0][:1].upper() + p[0][0][1:]
+        out.append([(w, sp) for w, sp in p])
+    return out
 
 
 def finalize_times(subs, dur):
@@ -376,7 +405,44 @@ def transform(sarvam: Sarvam, subs, output: str, lang: str):
     fn = sarvam.translate_en if output == "english" else (lambda t: sarvam.to_script(t, lang))
     with ThreadPoolExecutor(sarvam.workers) as ex:
         texts = list(ex.map(lambda s: fn(s["text"]), subs))
-    return [{**s, "text": t} for s, t in zip(subs, texts)]
+    return [{**s, "text": t, "words": remap_words(s["words"], t)} for s, t in zip(subs, texts)]
+
+
+def remap_words(src, text):
+    """Word times for converted text. Same word count (usual for native script): one to one.
+    Otherwise (translation): spread over the spoken span by word length. Marked approximate in the doc."""
+    tw = text.split()
+    if not tw:
+        return []
+    if len(tw) == len(src):
+        return [[t, w[1], w[2]] for t, w in zip(tw, src)]
+    a, b = src[0][1], src[-1][2]
+    total = sum(len(t) + 1 for t in tw)
+    out, t0 = [], a
+    for t in tw:
+        d = (b - a) * (len(t) + 1) / total
+        out.append([t, round(t0, 3), round(t0 + d, 3)])
+        t0 += d
+    return out
+
+
+def build_doc(subs, approx=False, pause=PAUSE_SPLIT):
+    """The editable word document: every word with its time, plus caption breaks per version.
+    Captions render as first word start -> last word end + pad (pad = linger, default LINGER)."""
+    words, breaks, nid = [], [], 1
+    for s in subs:
+        ws = s.get("words") or [[s["text"], s["start"], max(s["start"], s["end"] - LINGER)]]
+        breaks.append(nid)
+        for k, (t, a, b) in enumerate(ws):
+            w = {"id": nid, "t": t, "s": round(a, 3), "e": round(max(a, b), 3)}
+            if k == len(ws) - 1:
+                pad = round(s["end"] - w["e"], 3)
+                if abs(pad - LINGER) > 0.005:
+                    w["pad"] = max(0.0, pad)
+            words.append(w)
+            nid += 1
+    return {"v": 1, "approx": approx, "pause": pause, "nextId": nid, "words": words,
+            "versions": [{"id": "sentences", "name": "Sentences", "breaks": breaks}]}
 
 
 def wrap(t):
@@ -400,11 +466,78 @@ def to_srt(subs):
     return "".join(f"{n}\n{ts(s['start'])} --> {ts(s['end'])}\n{wrap(s['text'])}\n\n" for n, s in enumerate(subs, 1))
 
 
+# --------------------------------------------------------------------------- backfill: word timings for existing files
+def parse_srt(text):
+    out = []
+    for block in re.split(r"\n\s*\n", text.replace("\r", "").strip()):
+        lines = block.split("\n")
+        k = next((i for i, l in enumerate(lines) if "-->" in l), None)
+        if k is None:
+            continue
+        a, b = [x.strip() for x in lines[k].split("-->")]
+        sec = lambda t: (lambda h, m, rest: int(h) * 3600 + int(m) * 60 + float(rest.replace(",", ".")))(*t.split(":"))
+        txt = " ".join(" ".join(lines[k + 1:]).split())
+        if txt:
+            out.append({"start": sec(a), "end": sec(b), "text": txt})
+    return sorted(out, key=lambda c: c["start"])
+
+
+def doc_captions(doc):
+    """Sentences-version captions of a doc: [(start, end, [word dicts])]."""
+    ws, br = doc["words"], set(doc["versions"][0]["breaks"])
+    caps, cur = [], []
+    for w in ws:
+        if w["id"] in br and cur:
+            caps.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        caps.append(cur)
+    out = []
+    for c in caps:
+        spoken = [w for w in c if w["t"].strip()] or c
+        out.append((spoken[0]["s"], spoken[-1]["e"] + spoken[-1].get("pad", LINGER), c))
+    return out
+
+
+def realign_doc(aligner: Aligner, audio: torch.Tensor, doc, progress=None):
+    """Re-time every word of a doc against the audio, caption by caption. Keeps word ids, text, versions and
+    each caption's on-screen end (stored as the last word's pad)."""
+    caps = doc_captions(doc)
+    for n, (a, b, ws) in enumerate(caps):
+        spoken = [w for w in ws if w["t"].strip()]
+        if not spoken:
+            continue
+        spans = aligner.word_spans(audio, a, max(a + 0.1, b - LINGER), [w["t"] for w in spoken])
+        for w, (st, en, _) in zip(spoken, spans):
+            w["s"], w["e"] = round(st, 3), round(max(st, en), 3)
+        last = spoken[-1]
+        pad = round(b - last["e"], 3)
+        last.pop("pad", None)
+        if abs(pad - LINGER) > 0.005:
+            last["pad"] = max(0.0, pad)
+        if progress and n % 10 == 0:
+            progress(n / max(1, len(caps)))
+    doc["approx"] = False
+    return doc
+
+
+def doc_from_srt(text, pause=PAUSE_SPLIT):
+    """Words spread evenly over each caption: a starting point that realign_doc then times properly."""
+    subs = []
+    for c in parse_srt(text):
+        tw = c["text"].split()
+        span = max(0.1, c["end"] - LINGER - c["start"])
+        ws = [[t, c["start"] + span * i / len(tw), c["start"] + span * (i + 1) / len(tw)] for i, t in enumerate(tw)]
+        subs.append({**c, "words": ws})
+    return build_doc(subs, approx=True, pause=pause)
+
+
 # --------------------------------------------------------------------------- full run
 def run(src_path: str, sarvam: Sarvam, output="hinglish", lang="hi-IN", aligner: Aligner = None, progress=None,
         pause: float = PAUSE_SPLIT):
     """progress(stage, fraction). pause: split lines at mid-sentence gaps this long (0 = only at punctuation).
-    Returns (srt_text, report)."""
+    Returns (srt_text, report, doc)."""
     p = progress or (lambda *_: None)
     with tempfile.TemporaryDirectory() as work:
         wav_path = os.path.join(work, "audio.wav")
@@ -423,15 +556,16 @@ def run(src_path: str, sarvam: Sarvam, output="hinglish", lang="hi-IN", aligner:
         if output not in ("hinglish", "english_audio"):
             p("converting", 0)
         subs = transform(sarvam, subs, output, lang)
+        doc = build_doc(subs, approx=output == "english", pause=pause)
         rep.update({"duration": round(dur, 1), "segments": len(segs), "subtitles": len(subs),
                     "on_screen": round(sum(s["end"] - s["start"] for s in subs), 1)})
-        return to_srt(subs), rep
+        return to_srt(subs), rep, doc
 
 
 if __name__ == "__main__":  # local: python pipeline.py in.mp4 out.srt [output] [lang]
     import sys
     key = os.environ.get("SARVAM_API_KEY") or open(os.path.expanduser("~/.sarvam_key")).read()
-    srt, rep = run(sys.argv[1], Sarvam(key), *(sys.argv[3:5]),
+    srt, rep, _ = run(sys.argv[1], Sarvam(key), *(sys.argv[3:5]),
                    progress=lambda st, f: print(f"{st} {f:.0%}", file=sys.stderr))
     open(sys.argv[2], "w").write(srt)
     print(json.dumps(rep, indent=1, ensure_ascii=False))

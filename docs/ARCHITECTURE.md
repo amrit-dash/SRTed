@@ -11,8 +11,10 @@ browser ──upload──▶ Cloud Storage  uploads/{uid}/…            (delet
                                   worker/main.py → worker/pipeline.py
                                   writes outputs/{uid}/{id}/<name> - <type>.srt
                                          outputs/{uid}/{id}/audio.mp3      (48 kbps copy for the editor)
+                                         outputs/{uid}/{id}/doc.json       (every word with its time + versions)
+                                         outputs/{uid}/{id}/doc.orig.json  (untouched copy for "Restore AI version")
                                   updates jobs/{id}: stage, progress, status done|error
-browser watches jobs/{id} live; /edit/{id} saves outputs/{uid}/{id}/edited.srt
+browser watches jobs/{id} live; /edit/{id} saves outputs/{uid}/{id}/doc.json
 ```
 
 ## Components
@@ -30,7 +32,9 @@ browser watches jobs/{id} live; /edit/{id} saves outputs/{uid}/{id}/edited.srt
 | Function | Who | What |
 |---|---|---|
 | `createJob` | allowlisted users, admins | Validates upload path, output type, language, models, pause length (off or 0.2–3 s) and the daily limit (20 files / 24 h, admins unlimited); creates `jobs/{id}` and starts the Cloud Run Job with `JOB_ID`. |
-| `deleteJob` | owner or admin | Deletes the job doc, SRT, `edited.srt`, audio copy and any leftover upload. |
+| `deleteJob` | owner or admin | Deletes the job doc, everything under `outputs/{uid}/{id}/` and any leftover upload. Refused while the worker is alive (heartbeat within 10 min). |
+| `shareJob` | owner or admin (anyone can remove themselves) | Adds, changes or removes one person on a file (`view`, `edit` or `null`), up to 25 people. |
+| `prepareWords` | owner, editor or admin | Gives an older file exact word times: runs the worker with `MODE=words` on `audio.mp3`. No Sarvam calls. |
 | `adminGetConfig` | admin | Reads key status, allowlist, admins, model settings. |
 | `adminSetSarvamKey` | admin | Adds a new Secret Manager version for `sarvam-api-key` and destroys older ones. Rejects keys that don't look like `sk_…`. |
 | `adminSetAccess` | admin | Adds/removes emails in `allowlist` and `admins`. |
@@ -44,7 +48,7 @@ model name, reads the accepted names from the error, tries each one with 1 s of 
 
 | Path | Contents |
 |---|---|
-| `jobs/{id}` | `uid`, `email`, `fileName`, `storagePath`, `output`, `language`, `sttModel`, `translateModel`, `pauseSplit`, `status` (`starting` → `queued` → `running` → `done`/`error`), `stage`, `progress` (0–100), `outputPath`, `audioPath`, `report`, `error`, timestamps |
+| `jobs/{id}` | `uid`, `email`, `fileName`, `storagePath`, `output`, `language`, `sttModel`, `translateModel`, `pauseSplit`, `status` (`starting` → `queued` → `running` → `done`/`error`), `stage`, `progress` (0–100), `outputPath`, `audioPath`, `wordsStatus`, `wordsError`, `sharedWith`, `editors`, `report`, `error`, timestamps. `updatedAt` is the worker's 1-minute heartbeat; 10 quiet minutes means it died and the UI shows the file as stopped. |
 | `allowlist/{email}` | presence = may upload |
 | `admins/{email}` | presence = admin (also may upload) |
 | `settings/models` | discovered models and defaults |
@@ -53,8 +57,22 @@ model name, reads the accepted names from the error, tries each one with 1 s of 
 ## Access
 
 Google sign-in only, with a verified email. Uploads are allowed only for emails in `allowlist` or `admins`; this is
-enforced twice, in `storage.rules` and in `createJob`. Users can read their own jobs and outputs. The only output
-file a user can write is `edited.srt` for their own job.
+enforced twice, in `storage.rules` and in `createJob`. The only output file a browser can write is `doc.json`.
+
+| | Read job + files | Save `doc.json` | Share, delete |
+|---|---|---|---|
+| Owner | yes | yes, while approved | yes |
+| Admin | any file | any file | any file |
+| In `editors` | yes | yes | no |
+| In `sharedWith` only | yes | no | no |
+
+Shared people don't need to be on the allowlist, and sharing never gives upload rights. Emails in `sharedWith` and
+`editors` are lowercase. Storage rules may read two Firestore documents per request, so keep the owner check first.
+
+Two people can edit one file: the editor compares the live `doc.json` generation with the one it opened and asks before
+replacing someone else's save. `savedBy` in the file's metadata names who saved last.
+
+Files from before word documents may still have an `edited.srt`; it is read once as the starting point, never written.
 
 ## Secrets
 

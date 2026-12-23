@@ -55,6 +55,8 @@ export interface Job {
   uid: string;
   email: string;
   fileName: string;
+  sharedWith?: string[]; // lowercase emails of everyone the owner shared this file with
+  editors?: string[]; // the ones who can also edit
   output: Output;
   language?: string;
   sttModel?: string;
@@ -65,8 +67,12 @@ export interface Job {
   progress?: number;
   outputPath?: string;
   audioPath?: string;
+  wordsStatus?: "preparing" | "ready" | "error";
+  wordsError?: string;
   error?: string;
   createdAt?: { toDate(): Date };
+  startedAt?: { toDate(): Date };
+  updatedAt?: { toDate(): Date };
   report?: {
     subtitles: number; duration: number; on_screen: number; checked: number; removed: number;
     spot_check: number | null;
