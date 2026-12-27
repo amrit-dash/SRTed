@@ -31,11 +31,15 @@ browser watches jobs/{id} live; /edit/{id} saves outputs/{uid}/{id}/doc.json
 
 | Function | Who | What |
 |---|---|---|
-| `createJob` | allowlisted users, admins | Validates upload path, output type, language, models, pause length (off or 0.2–3 s) and the daily limit (20 files / 24 h, admins unlimited); creates `jobs/{id}` and starts the Cloud Run Job with `JOB_ID`. |
+| `createJob` | allowlisted users, admins | Validates upload path, output type, language, models, pause length (off or 0.2–3 s) and the daily limit (20 files / 24 h, admins unlimited); picks the Sarvam key (`keySource`, see Secrets); creates `jobs/{id}` and starts the Cloud Run Job with `JOB_ID`. |
 | `deleteJob` | owner or admin | Deletes the job doc, everything under `outputs/{uid}/{id}/` and any leftover upload. Refused while the worker is alive (heartbeat within 10 min). |
 | `shareJob` | owner or admin (anyone can remove themselves) | Adds, changes or removes one person on a file (`view`, `edit` or `null`), up to 25 people. |
 | `prepareWords` | owner, editor or admin | Gives an older file exact word times: runs the worker with `MODE=words` on `audio.mp3`. No Sarvam calls. |
-| `adminGetConfig` | admin | Reads key status, allowlist, admins, model settings. |
+| `setMyKey` | allowlisted users, admins | Tries the key on Sarvam, then stores it encrypted for the caller. |
+| `removeMyKey` | anyone signed in | Deletes the caller's own key. |
+| `setMyPrefs` | allowlisted users, admins | Saves the caller's defaults for new files. |
+| `adminGetConfig` | admin | Reads admin key status, allowlist, who may use the admin key, admins. |
+| `adminSetKeyAccess` | admin | Lets an approved person use the admin key, or stops them. |
 | `adminSetSarvamKey` | admin | Adds a new Secret Manager version for `sarvam-api-key` and destroys older ones. Rejects keys that don't look like `sk_…`. |
 | `adminSetAccess` | admin | Adds/removes emails in `allowlist` and `admins`. |
 | `adminFetchModels` | admin | Discovers usable Sarvam speech/translation models (see below) and stores them in `settings/models`. |
@@ -48,9 +52,11 @@ model name, reads the accepted names from the error, tries each one with 1 s of 
 
 | Path | Contents |
 |---|---|
-| `jobs/{id}` | `uid`, `email`, `fileName`, `storagePath`, `output`, `language`, `sttModel`, `translateModel`, `pauseSplit`, `status` (`starting` → `queued` → `running` → `done`/`error`), `stage`, `progress` (0–100), `outputPath`, `audioPath`, `wordsStatus`, `wordsError`, `sharedWith`, `editors`, `report`, `error`, timestamps. `updatedAt` is the worker's 1-minute heartbeat; 10 quiet minutes means it died and the UI shows the file as stopped. |
-| `allowlist/{email}` | presence = may upload |
+| `jobs/{id}` | `uid`, `email`, `fileName`, `storagePath`, `output`, `language`, `sttModel`, `translateModel`, `pauseSplit`, `keySource` (`own` or `admin`; missing on older jobs = `admin`), `status` (`starting` → `queued` → `running` → `done`/`error`), `stage`, `progress` (0–100), `outputPath`, `audioPath`, `wordsStatus`, `wordsError`, `sharedWith`, `editors`, `report`, `error`, timestamps. `updatedAt` is the worker's 1-minute heartbeat; 10 quiet minutes means it died and the UI shows the file as stopped. |
+| `allowlist/{email}` | presence = may upload; `adminKey: true` = may also use the admin key |
 | `admins/{email}` | presence = admin (also may upload) |
+| `users/{uid}` | `key.last4` and `prefs` (own defaults); readable only by that person |
+| `userKeys/{uid}` | encrypted Sarvam key; closed to every browser |
 | `settings/models` | discovered models and defaults |
 | `config/sarvam` | key metadata (never the key itself) |
 
@@ -76,8 +82,15 @@ Files from before word documents may still have an `edited.srt`; it is read once
 
 ## Secrets
 
-The Sarvam API key lives in Secret Manager as `sarvam-api-key` (only the newest version enabled). The worker gets it
-as the `SARVAM_API_KEY` env var via `--set-secrets`. The key never reaches the browser or Firestore, and the worker's Sarvam client
+A person's own key always wins, then the admin key if they are an admin or have `adminKey`, else `createJob` refuses
+(`pickKeySource` in `functions/src/keys.ts`). The worker follows `keySource` and never falls back to the admin key.
+
+Personal keys are sealed with AES-256-GCM, with the uid as associated data so a copied record won't open on another account.
+The 32-byte master key is the secret `USER_KEY_ENCRYPTION`. `functions/src/keys.ts` seals and `worker/user_keys.py` opens;
+change both together.
+
+The admin Sarvam key lives in Secret Manager as `sarvam-api-key` (only the newest version enabled). The worker gets it
+as the `SARVAM_API_KEY` env var via `--set-secrets`. The admin key never reaches the browser or Firestore, and the worker's Sarvam client
 replaces it with `***` in its error messages, which are stored on the job.
 
 `web/src/firebaseConfig.json` holds the Firebase web config. Its `apiKey` is a public client identifier, not a

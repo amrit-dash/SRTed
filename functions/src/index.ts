@@ -5,6 +5,8 @@ import { setGlobalOptions } from "firebase-functions/v2";
 import { JobsClient } from "@google-cloud/run";
 import { getStorage } from "firebase-admin/storage";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
+import { defineSecret } from "firebase-functions/params";
+import { pickKeySource, sealKey } from "./keys";
 
 initializeApp();
 const db = getFirestore();
@@ -14,6 +16,7 @@ setGlobalOptions({ region: REGION, maxInstances: 5 });
 const PROJECT = process.env.GCLOUD_PROJECT!;
 const JOB_NAME = `projects/${PROJECT}/locations/${REGION}/jobs/subs-worker`;
 const SECRET = `projects/${PROJECT}/secrets/sarvam-api-key`;
+const USER_KEY_ENCRYPTION = defineSecret("USER_KEY_ENCRYPTION"); // seals people's own keys; the worker opens them
 const DAILY_LIMIT = 20;
 const SHARE_LIMIT = 25; // people per file
 
@@ -31,23 +34,39 @@ function email(req: CallableRequest): string {
 async function isAdmin(e: string) {
   return (await db.doc(`admins/${e}`).get()).exists;
 }
+/** What an email may do. adminKey: may run files on the admin key without having one of their own. */
+async function accessOf(e: string) {
+  const [allow, admin] = await Promise.all([db.doc(`allowlist/${e}`).get(), isAdmin(e)]);
+  return { admin, approved: allow.exists || admin, adminKey: admin || allow.data()?.adminKey === true };
+}
+async function requireApproved(req: CallableRequest) {
+  const a = await accessOf(email(req));
+  if (!a.approved) throw new HttpsError("permission-denied", "Your email is not approved yet. Ask the admin.");
+  return a;
+}
 async function requireAdmin(req: CallableRequest) {
   const e = email(req);
   if (!(await isAdmin(e))) throw new HttpsError("permission-denied", "Admins only.");
   return e;
 }
 
+/** Seconds of mid-sentence silence that end a line; 0 = only at punctuation. */
+function checkPause(pause: unknown): number {
+  if (typeof pause !== "number" || !(pause === 0 || (pause >= 0.2 && pause <= 3)))
+    throw new HttpsError("invalid-argument", "Pause length must be off or between 0.2 and 3 seconds.");
+  return pause;
+}
+
 // ------------------------------------------------------------------ user: start a job
 export const createJob = onCall(async (req) => {
   const e = email(req);
   const uid = req.auth!.uid;
-  const allowed = (await db.doc(`allowlist/${e}`).get()).exists || (await isAdmin(e));
-  if (!allowed) throw new HttpsError("permission-denied", "Your email is not approved yet. Ask the admin.");
+  const who = await requireApproved(req);
+  const keySource = pickKeySource({ ...who, hasOwnKey: (await db.doc(`userKeys/${uid}`).get()).exists });
+  if (!keySource) throw new HttpsError("failed-precondition", "Add your Sarvam API key in Settings first.");
 
   const { storagePath, fileName, output, language, sttModel, translateModel, pauseSplit } = req.data ?? {};
-  const pause = pauseSplit ?? 0.6; // seconds of mid-sentence silence that end a line; 0 = only at punctuation
-  if (typeof pause !== "number" || !(pause === 0 || (pause >= 0.2 && pause <= 3)))
-    throw new HttpsError("invalid-argument", "Pause length must be off or between 0.2 and 3 seconds.");
+  const pause = checkPause(pauseSplit ?? 0.6);
   const m = await modelSettings();
   const stt = sttModel ?? m.defaults.stt;
   const tr = translateModel ?? m.defaults.translate;
@@ -61,11 +80,11 @@ export const createJob = onCall(async (req) => {
 
   const since = Timestamp.fromMillis(Date.now() - 24 * 3600 * 1000);
   const recent = await db.collection("jobs").where("uid", "==", uid).where("createdAt", ">", since).count().get();
-  if (recent.data().count >= DAILY_LIMIT && !(await isAdmin(e)))
+  if (recent.data().count >= DAILY_LIMIT && !who.admin)
     throw new HttpsError("resource-exhausted", `Daily limit of ${DAILY_LIMIT} files reached.`);
 
   const ref = await db.collection("jobs").add({
-    uid, email: e, fileName, storagePath, output, language: language ?? "hi-IN", sttModel: stt, translateModel: tr, pauseSplit: pause,
+    uid, email: e, fileName, storagePath, output, language: language ?? "hi-IN", sttModel: stt, translateModel: tr, pauseSplit: pause, keySource,
     status: "starting", stage: "queued", progress: 0, createdAt: FieldValue.serverTimestamp(),
   });
   try {
@@ -135,6 +154,60 @@ async function reason(r: Response) {
     return String(j.detail ?? j.error?.message ?? t).slice(0, 200);
   } catch { return t.slice(0, 200); }
 }
+
+/** Check a pasted key's shape, then try it on Sarvam. Returns the trimmed key. */
+async function checkSarvamKey(raw: unknown): Promise<string> {
+  const key = String(raw ?? "").trim();
+  if (!/^sk_[A-Za-z0-9_]{10,}$/.test(key)) throw new HttpsError("invalid-argument", "That doesn't look like a Sarvam key.");
+  if (key.startsWith("sk_samvaad_"))
+    throw new HttpsError("invalid-argument", "This is a Samvaad (Voice Agents) key. Use a key from dashboard.sarvam.ai.");
+
+  // test before saving
+  const r = await translate(key, "mayura:v1");
+  if (r.status === 401 || r.status === 403) throw new HttpsError("invalid-argument", "Sarvam rejected this key.");
+  if (!r.ok) throw new HttpsError("unavailable", `Sarvam test call failed (${r.status}). Try again.`);
+  return key;
+}
+
+// ------------------------------------------------------------------ settings: a person's own key and defaults
+/** Save the caller's own Sarvam key, sealed. userKeys/{uid} is closed to every browser; users/{uid} holds only last4. */
+export const setMyKey = onCall({ secrets: [USER_KEY_ENCRYPTION] }, async (req) => {
+  await requireApproved(req);
+  const uid = req.auth!.uid;
+  const key = await checkSarvamKey(req.data?.key);
+  const last4 = key.slice(-4);
+  const batch = db.batch();
+  batch.set(db.doc(`userKeys/${uid}`), { ...sealKey(USER_KEY_ENCRYPTION.value(), uid, key), updatedAt: FieldValue.serverTimestamp() });
+  batch.set(db.doc(`users/${uid}`), { key: { last4, updatedAt: FieldValue.serverTimestamp() } }, { merge: true });
+  await batch.commit();
+  return { ok: true, last4 };
+});
+
+/** Anyone signed in can remove their own key, even after losing upload access. */
+export const removeMyKey = onCall(async (req) => {
+  email(req);
+  const uid = req.auth!.uid;
+  const batch = db.batch();
+  batch.delete(db.doc(`userKeys/${uid}`));
+  batch.set(db.doc(`users/${uid}`), { key: FieldValue.delete() }, { merge: true });
+  await batch.commit();
+  return { ok: true };
+});
+
+/** Starting values for the caller's new files. Each file can still change them. */
+export const setMyPrefs = onCall(async (req) => {
+  await requireApproved(req);
+  const { output, language, stt: s, translate: t, pauseSplit } = req.data ?? {};
+  if (!OUTPUTS.includes(output)) throw new HttpsError("invalid-argument", "Unknown output type.");
+  if (!LANGS.includes(language)) throw new HttpsError("invalid-argument", "Pick a language.");
+  const pause = checkPause(pauseSplit);
+  const m = await modelSettings();
+  // null = follow the site default, so an admin changing it still reaches people who never picked a model
+  if ((s !== null && !usable(m.stt, s)) || (t !== null && !usable(m.translate, t)))
+    throw new HttpsError("invalid-argument", "Pick available models.");
+  await db.doc(`users/${req.auth!.uid}`).set({ prefs: { output, language, stt: s, translate: t, pauseSplit: pause } }, { merge: true });
+  return { ok: true };
+});
 
 /** Give an older file exact word timings from its saved audio copy (worker MODE=words). Owner, editor or admin. No Sarvam cost. */
 export const prepareWords = onCall(async (req) => {
@@ -252,25 +325,14 @@ export const adminGetConfig = onCall(async (req) => {
   return {
     sarvam: cfg.exists ? cfg.data() : null,
     allowlist: allow.docs.map((d) => d.id).sort(),
+    adminKeyUsers: allow.docs.filter((d) => d.data().adminKey === true).map((d) => d.id).sort(),
     admins: admins.docs.map((d) => d.id).sort(),
   };
 });
 
 export const adminSetSarvamKey = onCall(async (req) => {
   const by = await requireAdmin(req);
-  const key = String(req.data?.key ?? "").trim();
-  if (!/^sk_[A-Za-z0-9_]{10,}$/.test(key)) throw new HttpsError("invalid-argument", "That doesn't look like a Sarvam key.");
-  if (key.startsWith("sk_samvaad_"))
-    throw new HttpsError("invalid-argument", "This is a Samvaad (Voice Agents) key. Use a key from dashboard.sarvam.ai.");
-
-  // test before saving
-  const r = await fetch("https://api.sarvam.ai/translate", {
-    method: "POST",
-    headers: { "api-subscription-key": key, "Content-Type": "application/json" },
-    body: JSON.stringify({ input: "namaste", source_language_code: "hi-IN", target_language_code: "en-IN", model: "mayura:v1" }),
-  });
-  if (r.status === 401 || r.status === 403) throw new HttpsError("invalid-argument", "Sarvam rejected this key.");
-  if (!r.ok) throw new HttpsError("unavailable", `Sarvam test call failed (${r.status}). Try again.`);
+  const key = await checkSarvamKey(req.data?.key);
 
   const [v] = await secrets.addSecretVersion({ parent: SECRET, payload: { data: Buffer.from(key, "utf8") } });
   // keep only the newest version enabled (Secret Manager free tier: 6 active versions)
@@ -289,7 +351,20 @@ export const adminSetAccess = onCall(async (req) => {
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) throw new HttpsError("invalid-argument", "Bad email.");
   if (list === "admins" && !add && e === by) throw new HttpsError("failed-precondition", "You can't remove yourself.");
   const ref = db.doc(`${list}/${e}`);
-  if (add) await ref.set({ addedBy: by, addedAt: FieldValue.serverTimestamp() });
+  if (add) await ref.set({ addedBy: by, addedAt: FieldValue.serverTimestamp() }, { merge: true }); // keeps adminKey
   else await ref.delete();
+  return { ok: true };
+});
+
+/** Let one approved person run files on the admin key, or stop them. Files already started keep the key they began with. */
+export const adminSetKeyAccess = onCall(async (req) => {
+  await requireAdmin(req);
+  const { email: target, allow } = req.data ?? {};
+  const e = String(target ?? "").trim().toLowerCase();
+  if (!/^[^@\s/]+@[^@\s/]+\.[^@\s/]+$/.test(e)) throw new HttpsError("invalid-argument", "Bad email.");
+  if (typeof allow !== "boolean") throw new HttpsError("invalid-argument", "Bad access value.");
+  const ref = db.doc(`allowlist/${e}`);
+  if (!(await ref.get()).exists) throw new HttpsError("not-found", "Approve this person first.");
+  await ref.update({ adminKey: allow });
   return { ok: true };
 });

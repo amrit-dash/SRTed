@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-/** Tiny client-side router: three routes (/, /admin, /edit/:id) don't need a library. */
+/** Tiny client-side router: four routes (/, /settings, /admin, /edit/:id) don't need a library. */
 export function navigate(to: string) {
   if (to === location.pathname) return;
   history.pushState(null, "", to);

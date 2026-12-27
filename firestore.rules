@@ -26,6 +26,15 @@ service cloud.firestore {
       allow read: if signedIn();
       allow write: if false;
     }
+    // Own profile: last 4 characters of their key + their defaults. Written only by setMyKey, removeMyKey, setMyPrefs.
+    match /users/{uid} {
+      allow get: if signedIn() && uid == request.auth.uid;
+      allow list, write: if false;
+    }
+    // Sealed Sarvam keys. No browser can read these, not even the owner's or an admin's.
+    match /userKeys/{uid} {
+      allow read, write: if false;
+    }
     match /config/{doc} {
       allow read: if isAdmin();
       allow write: if false;

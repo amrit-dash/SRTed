@@ -5,18 +5,20 @@ import { doc, getDoc } from "firebase/firestore";
 import { auth, db, google } from "./firebase";
 import Home from "./Home";
 import { link, usePath } from "./nav";
+import { Access, useProfile } from "./profile";
 import "./styles.css";
 
 const Admin = lazy(() => import("./Admin")); // admin code only loads for admins
+const Settings = lazy(() => import("./Settings"));
 const Editor = lazy(() => import("./Editor")); // editor loads when someone opens a file
-
-type Access = { approved: boolean; admin: boolean };
 
 function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined);
   const [access, setAccess] = useState<Access | null>(null);
   const path = usePath();
-  const isAdmin = path.startsWith("/admin");
+  const profile = useProfile(user);
+  const isAdmin = path.startsWith("/admin"), isSettings = path.startsWith("/settings");
+  const tab = isAdmin ? "admin" : isSettings ? "settings" : "home";
   const editId = path.match(/^\/edit\/([\w-]+)/)?.[1];
 
   useEffect(() => onAuthStateChanged(auth, setUser), []);
@@ -25,8 +27,8 @@ function App() {
     if (!user?.email) return;
     const e = user.email.toLowerCase();
     Promise.all([getDoc(doc(db, "allowlist", e)), getDoc(doc(db, "admins", e))])
-      .then(([a, b]) => setAccess({ approved: a.exists() || b.exists(), admin: b.exists() }))
-      .catch(() => setAccess({ approved: false, admin: false }));
+      .then(([a, b]) => setAccess({ approved: a.exists() || b.exists(), admin: b.exists(), adminKey: b.exists() || a.data()?.adminKey === true }))
+      .catch(() => setAccess({ approved: false, admin: false, adminKey: false }));
   }, [user]);
 
   return (
@@ -35,15 +37,13 @@ function App() {
         <a href="/" onClick={link} className="brand"><img src="/icon.svg" alt="" width="28" height="28" />
           SRTed</a>
         <nav>
-          <ThemeSwitch />
-          {access && (
-            <a href="/" onClick={link} className={!isAdmin ? "on" : ""} aria-current={!isAdmin ? "page" : undefined}>Subtitles</a>
-          )}
-          {access?.admin && <a href="/admin" onClick={link} className={isAdmin ? "on" : ""} aria-current={isAdmin ? "page" : undefined}>Admin</a>}
+          {access && <NavLink to="/" on={tab === "home"}>Subtitles</NavLink>}
+          {access && <NavLink to="/settings" on={tab === "settings"}>Settings</NavLink>}
+          {access?.admin && <NavLink to="/admin" on={tab === "admin"}>Admin</NavLink>}
           {user && (
             <button className="quiet" onClick={() => signOut(auth)} title={user.email ?? ""}>
               {user.photoURL && <img src={user.photoURL} alt="" width="24" height="24" className="avatar" referrerPolicy="no-referrer" />}
-              Sign out
+              <span className="so-label">Sign out</span>
             </button>
           )}
         </nav>
@@ -54,11 +54,17 @@ function App() {
           : !access ? <Skeleton />
           : isAdmin ? (access.admin ? <Suspense fallback={<Skeleton />}><Admin /></Suspense>
             : <Notice title="Admins only" text="Your account can't open this page." />)
+          : isSettings ? <Suspense fallback={<Skeleton />}><Settings access={access} profile={profile} /></Suspense>
           : editId ? <Suspense fallback={<Skeleton />}><Editor jobId={editId} user={user} admin={access.admin} /></Suspense>
-          : <Home user={user} approved={access.approved} />}
+          : !profile ? <Skeleton />
+          : <Home user={user} access={access} profile={profile} />}
       </main>
     </div>
   );
+}
+
+function NavLink({ to, on, children }: { to: string; on: boolean; children: string }) {
+  return <a href={to} onClick={link} className={on ? "on" : ""} aria-current={on ? "page" : undefined}>{children}</a>;
 }
 
 const LINES = [
@@ -101,34 +107,6 @@ function SignIn() {
   );
 }
 
-type Theme = "system" | "light" | "dark";
-const ICONS: Record<Theme, string> = {
-  system: "M4 5h16v11H4zM9 20h6M12 16v4",
-  light: "M12 4V2m0 20v-2m8-8h2M2 12h2m13.66-5.66 1.41-1.41M4.93 19.07l1.41-1.41m0-11.32L4.93 4.93m14.14 14.14-1.41-1.41M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z",
-  dark: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
-};
-function ThemeSwitch() {
-  const [t, setT] = useState<Theme>(() => {
-    try { const v = localStorage.getItem("theme"); return v === "light" || v === "dark" ? v : "system"; } catch { return "system"; }
-  });
-  useEffect(() => {
-    const el = document.documentElement;
-    if (t === "system") delete el.dataset.theme; else el.dataset.theme = t;
-    try { t === "system" ? localStorage.removeItem("theme") : localStorage.setItem("theme", t); } catch { /* private mode */ }
-  }, [t]);
-  return (
-    <span className="theme" role="group" aria-label="Theme">
-      {(["system", "light", "dark"] as Theme[]).map((k) => (
-        <button key={k} aria-pressed={t === k} onClick={() => setT(k)} title={k === "system" ? "Match my device" : k === "light" ? "Light" : "Dark"}
-          aria-label={k === "system" ? "Match my device" : `${k[0].toUpperCase()}${k.slice(1)} theme`}>
-          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden><path d={ICONS[k]} fill="none" stroke="currentColor" strokeWidth="1.8"
-            strokeLinecap="round" strokeLinejoin="round" /></svg>
-        </button>
-      ))}
-    </span>
-  );
-}
-
 function Notice({ title, text }: { title: string; text: string }) {
   return <section className="card notice"><h2>{title}</h2><p className="muted">{text}</p></section>;
 }
@@ -137,13 +115,25 @@ function Skeleton() {
   return <div className="card skeleton" aria-busy="true"><div /><div /><div /></div>;
 }
 
-// Local-only screenshots of signed-in screens: ?preview, ?preview=admin, ?preview=signin
+// Local-only screenshots of signed-in screens: ?preview, ?preview=admin|settings|settings-admin|signin|shared|viewer|editor.
+// Add &nokey for someone who has no Sarvam key yet.
 const preview = import.meta.env.DEV && new URLSearchParams(location.search).get("preview");
 const fake = { uid: "preview", email: "preview@example.com" } as User;
+function Preview({ name }: { name: string }) {
+  const profile = useProfile(fake);
+  const admin = name === "admin" || name === "settings-admin";
+  const access: Access = { approved: name !== "shared", admin, adminKey: admin };
+  const tab = name.startsWith("settings") ? "settings" : name === "admin" ? "admin" : "home";
+  if (!profile) return null;
+  return (
+    <div className="shell"><header className="top"><a className="brand"><img src="/icon.svg" alt="" width="28" height="28" />SRTed</a>
+      {name !== "signin" && <nav><NavLink to="/" on={tab === "home"}>Subtitles</NavLink><NavLink to="/settings" on={tab === "settings"}>Settings</NavLink>
+        {admin && <NavLink to="/admin" on={tab === "admin"}>Admin</NavLink>}<button className="quiet"><span className="so-label">Sign out</span></button></nav>}</header>
+      <main><Suspense fallback={null}>{name === "admin" ? <Admin /> : tab === "settings" ? <Settings access={access} profile={profile} />
+        : name === "signin" ? <SignIn /> : name === "viewer" ? <Editor jobId="demo-view" user={fake} /> : name === "editor" ? <Editor jobId="demo" user={fake} />
+        : <Home user={fake} access={access} profile={profile} />}</Suspense></main></div>
+  );
+}
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{preview !== false && preview !== null ? (
-    <div className="shell"><header className="top"><a className="brand"><img src="/icon.svg" alt="" width="28" height="28" />SRTed</a><nav><ThemeSwitch /></nav></header>
-      <main><Suspense fallback={null}>{preview === "admin" ? <Admin /> : preview === "signin" ? <SignIn /> : preview === "shared" ? <Home user={fake} approved={false} /> : preview === "viewer" ? <Editor jobId="demo-view" user={fake} /> : preview === "editor" ? <Editor jobId="demo" user={fake} />
-        : <Home user={fake} />}</Suspense></main></div>
-  ) : <App />}</StrictMode>,
+  <StrictMode>{preview !== false && preview !== null ? <Preview name={preview} /> : <App />}</StrictMode>,
 );

@@ -7,8 +7,10 @@ set -euo pipefail
 
 PROJECT=${1:?project id required}
 WHAT=${2:-all}
-ACCOUNT=amrit.dash60@gmail.com          # always deploy as this account
-ADMIN=amrit.dash60@gmail.com            # first admin (seeded once)
+cd "$(dirname "$0")"
+[ -f deploy.env ] && . ./deploy.env     # your ACCOUNT and ADMIN; not in git, see deploy.env.example
+ACCOUNT=${ACCOUNT:?set ACCOUNT in deploy.env (the Google account to deploy as)}
+ADMIN=${ADMIN:-$ACCOUNT}                # first admin (seeded once)
 REGION=us-central1                      # Cloud Storage free tier region
 BUCKET=$PROJECT.firebasestorage.app
 IMG=$REGION-docker.pkg.dev/$PROJECT/subs/worker:latest
@@ -18,10 +20,23 @@ export CLOUDSDK_CORE_ACCOUNT=$ACCOUNT CLOUDSDK_CORE_PROJECT=$PROJECT
 # gcloud's bundled Python 3.14 crashes in `gcloud storage` (ssl.PROTOCOL_TLSv1 removed); 3.13 works
 [ -x /opt/homebrew/bin/python3.13 ] && export CLOUDSDK_PYTHON=/opt/homebrew/bin/python3.13
 FB=(firebase --account "$ACCOUNT" --project "$PROJECT" --non-interactive)
-cd "$(dirname "$0")"
 log() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 NUM=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
 FN_SA=$NUM-compute@developer.gserviceaccount.com
+
+# Seals people's own Sarvam keys. Created once and never replaced: a new value would make every saved key unreadable.
+user_key_secret() {
+  log "Secret for people's own keys"
+  gcloud secrets describe USER_KEY_ENCRYPTION >/dev/null 2>&1 \
+    || gcloud secrets create USER_KEY_ENCRYPTION --replication-policy=automatic
+  if [ -z "$(gcloud secrets versions list USER_KEY_ENCRYPTION --format='value(name)')" ]; then
+    openssl rand -base64 32 | gcloud secrets versions add USER_KEY_ENCRYPTION --data-file=-
+  fi
+  for sa in $WORKER_SA $FN_SA; do
+    gcloud secrets add-iam-policy-binding USER_KEY_ENCRYPTION --member=serviceAccount:$sa \
+      --role=roles/secretmanager.secretAccessor -q >/dev/null
+  done
+}
 
 setup() {
   log "Enable APIs"
@@ -103,15 +118,17 @@ EOF
 }
 
 worker() {
+  user_key_secret
   log "Build worker image (Cloud Build, ~10-15 min first time)"
   gcloud builds submit worker --tag $IMG --region=$REGION --timeout=45m
   log "Deploy Cloud Run Job"
   gcloud run jobs deploy subs-worker --image $IMG --region $REGION --service-account $WORKER_SA \
     --cpu 2 --memory 4Gi --task-timeout 3600 --max-retries 0 --tasks 1 \
-    --set-secrets SARVAM_API_KEY=sarvam-api-key:latest --set-env-vars BUCKET=$BUCKET
+    --set-secrets SARVAM_API_KEY=sarvam-api-key:latest,USER_KEY_ENCRYPTION=USER_KEY_ENCRYPTION:latest --set-env-vars BUCKET=$BUCKET
 }
 
 app() {
+  user_key_secret
   log "Web config"
   APP_ID=$("${FB[@]}" apps:list WEB --json | python3 -c "import json,sys;a=json.load(sys.stdin)['result'];print(a[0]['appId'] if a else '')")
   if [ -z "$APP_ID" ]; then

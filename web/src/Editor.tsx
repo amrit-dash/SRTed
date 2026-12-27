@@ -77,13 +77,19 @@ export default function Editor({ jobId, user, admin = false }: { jobId: string; 
     (async () => {
       try {
         if (import.meta.env.DEV && jobId.startsWith("demo")) { // local screenshots only
-          const srt = (await import("../../../Aman Final Draft - Hinglish.srt?raw")).default as string;
-          const d = D.docFromSrt(srt);
-          setJob({ id: "demo", uid: jobId === "demo" ? user.uid : "other", sharedWith: [user.email!], email: "owner@example.com", fileName: "Aman Final Draft.mp4", output: "hinglish", status: "done", outputPath: "x/demo.srt" } as Job);
+          const srt = (await import("./demo.srt?raw")).default as string;
+          const d = { ...D.docFromSrt(srt), approx: false };
+          setJob({ id: "demo", uid: jobId === "demo" ? user.uid : "other", sharedWith: [user.email!], email: "owner@example.com", fileName: "Open mic, final cut.mp4", output: "hinglish", status: "done", outputPath: "x/demo.srt" } as Job);
           original.current = d; reset(d);
-          const pk = new Float32Array(70000); d.words.forEach((w) => { for (let i = Math.floor(w.s * 100); i < w.e * 100; i++) pk[i] = 0.3 + Math.abs(Math.sin(i * 0.37)) * 0.6; });
+          const pk = new Float32Array(6000); d.words.forEach((w) => { for (let i = Math.floor(w.s * 100); i < w.e * 100; i++) pk[i] = 0.3 + Math.abs(Math.sin(i * 0.37)) * 0.6; });
           for (let i = 0; i < pk.length; i++) if (!pk[i]) pk[i] = Math.random() * 0.06;
-          setPeaks(pk); setDur(690);
+          setPeaks(pk); setDur(60);
+          const wav = new DataView(new ArrayBuffer(44 + 480000)); // a silent minute, 8 kHz 8-bit mono, so the player works
+          [0x52494646, 0, 0x57415645, 0x666d7420].forEach((x, i) => wav.setUint32(i * 4, x)); wav.setUint32(4, 480036, true); wav.setUint32(16, 16, true);
+          wav.setUint16(20, 1, true); wav.setUint16(22, 1, true); wav.setUint32(24, 8000, true); wav.setUint32(28, 8000, true); wav.setUint16(32, 1, true);
+          wav.setUint16(34, 8, true); wav.setUint32(36, 0x64617461); wav.setUint32(40, 480000, true); new Uint8Array(wav.buffer, 44).fill(128);
+          url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" })); setSrc(url);
+          timeRef.current = 9; setTime(9);
           return;
         }
         const { getDoc } = await import("firebase/firestore");

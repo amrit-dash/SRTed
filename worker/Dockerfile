@@ -12,6 +12,6 @@ RUN pip install --no-cache-dir torch==2.5.1 torchaudio==2.5.1 --index-url https:
 ENV TORCH_HOME=/models
 RUN python -c "from torchaudio.pipelines import MMS_FA as b; b.get_model()"
 
-COPY pipeline.py main.py ./
+COPY pipeline.py main.py user_keys.py ./
 ENV PYTHONUNBUFFERED=1
 CMD ["python", "main.py"]

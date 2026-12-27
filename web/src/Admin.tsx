@@ -1,28 +1,28 @@
 import { useEffect, useState } from "react";
 import { collection, limit, onSnapshot, orderBy, query } from "firebase/firestore";
-import { call, db, Job, ModelInfo } from "./firebase";
-import { JobRow, ModelSelect, useModels } from "./Home";
+import { call, db, Job } from "./firebase";
+import { JobRow } from "./Home";
+import { link } from "./nav";
 
 type Config = {
-  sarvam: { last4: string; updatedBy?: string } | null;
   allowlist: string[];
+  adminKeyUsers: string[]; // approved people who may run files on the admin key
   admins: string[];
 };
 const getConfig = call<void, Config>("adminGetConfig");
-const setKey = call<{ key: string }, { last4: string }>("adminSetSarvamKey");
+const setKeyAccess = call<{ email: string; allow: boolean }>("adminSetKeyAccess");
 const setAccess = call<{ list: "allowlist" | "admins"; email: string; add: boolean }>("adminSetAccess");
-const fetchModels = call<void, { stt: number; translate: number }>("adminFetchModels");
-const setDefaults = call<{ stt: string; translate: string }>("adminSetDefaults");
 
 export default function Admin() {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [err, setErr] = useState("");
   const [jobs, setJobs] = useState<Job[]>([]);
   const [max, setMax] = useState(30);
-  const reload = () => getConfig().then(setCfg).catch((e) => setErr(e.message));
+  const reload = () => import.meta.env.DEV && location.search.includes("preview") ? Promise.resolve(setCfg(DEMO_CFG)) : getConfig().then(setCfg).catch((e) => setErr(e.message));
 
   useEffect(() => { reload(); }, []);
   useEffect(() => {
+    if (import.meta.env.DEV && location.search.includes("preview")) return;
     const q = query(collection(db, "jobs"), orderBy("createdAt", "desc"), limit(max));
     return onSnapshot(q, (s) => setJobs(s.docs.map((d) => ({ id: d.id, ...d.data() }) as Job)), (e) => setErr(e.message));
   }, [max]);
@@ -30,20 +30,15 @@ export default function Admin() {
   return (
     <div className="admin">
       <h1 className="pane-title">Admin</h1>
+      <p className="muted">The admin key and models are in <a href="/settings" onClick={link}>Settings</a>.</p>
       {err && <p className="error">{err}</p>}
       <div className="admin-grid">
-        <div className="col">
-          {cfg ? <KeyCard cfg={cfg} onSaved={reload} /> : <div className="card skeleton"><div /><div /></div>}
-          <ModelsCard />
-        </div>
-        <div className="col">
           {cfg ? <>
-            <ListCard title="Approved people" hint="These Google accounts can upload files and download subtitles."
-              list="allowlist" emails={cfg.allowlist} onChange={reload} />
-            <ListCard title="Admins" hint="Admins can open, edit, share and delete everyone's files, change the key and models, and approve people."
+            <ListCard title="Approved people" hint="These Google accounts can upload files. They use their own Sarvam key unless you switch on the admin key for them."
+              list="allowlist" emails={cfg.allowlist} keyUsers={cfg.adminKeyUsers} admins={cfg.admins} onChange={reload} />
+            <ListCard title="Admins" hint="Admins can open, edit, share and delete everyone's files, change the admin key and models, and approve people. They can always use the admin key."
               list="admins" emails={cfg.admins} onChange={reload} />
           </> : <div className="card skeleton"><div /><div /></div>}
-        </div>
       </div>
       <section className="admin-jobs">
         <div className="queue-head"><h2 className="pane-title sm">Files from everyone</h2></div>
@@ -55,134 +50,19 @@ export default function Admin() {
   );
 }
 
-function KeyCard({ cfg, onSaved }: { cfg: Config; onSaved: () => void }) {
-  const [key, setK] = useState("");
-  const [state, setState] = useState<{ busy?: boolean; err?: string; ok?: string }>({});
-  async function save() {
-    setState({ busy: true });
-    try {
-      const r = await setKey({ key });
-      setK("");
-      setState({ ok: `Saved. The key ending in ${r.last4} is now in use.` });
-      onSaved();
-    } catch (e: any) {
-      setState({ err: e.message });
-    }
-  }
-  const s = cfg.sarvam;
-  return (
-    <section className="card">
-      <h2>Sarvam API key</h2>
-      <p className="muted small">
-        {s ? <>In use: the key ending in <b>{s.last4}</b>{s.updatedBy ? `, saved by ${s.updatedBy}` : ""}. </>
-          : "The key set during setup is in use. "}
-        Keys are kept in Google Secret Manager and never shown in full. Create one at{" "}
-        <a href="https://dashboard.sarvam.ai" target="_blank" rel="noreferrer">dashboard.sarvam.ai</a>;
-        Samvaad (Voice Agents) keys won't work.
-      </p>
-      <form className="row" onSubmit={(e) => { e.preventDefault(); save(); }}>
-        <input type="password" placeholder="Paste a new key" value={key} onChange={(e) => setK(e.target.value)}
-          autoComplete="off" aria-label="New Sarvam API key" />
-        <button className="primary" disabled={!key || state.busy}>{state.busy ? "Testing key…" : "Test and save"}</button>
-      </form>
-      {state.err && <p className="error small">{state.err}</p>}
-      {state.ok && <p className="ok small">{state.ok}</p>}
-    </section>
-  );
-}
-
-function ModelsCard() {
-  const m = useModels() as ReturnType<typeof useModels> & { fetchedAt?: { toDate(): Date }; fetchedBy?: string };
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ err?: string; ok?: string }>({});
-  const [stt, setStt] = useState<string | null>(null);
-  const [tr, setTr] = useState<string | null>(null);
-  const curStt = stt ?? m.defaults.stt, curTr = tr ?? m.defaults.translate;
-  const dirty = curStt !== m.defaults.stt || curTr !== m.defaults.translate;
-
-  async function refresh() {
-    setBusy(true); setMsg({});
-    try {
-      const r = await fetchModels();
-      setMsg({ ok: `Checked ${r.stt} speech and ${r.translate} translation models.` });
-    } catch (e: any) { setMsg({ err: e.message }); } finally { setBusy(false); }
-  }
-  async function save() {
-    setMsg({});
-    try { await setDefaults({ stt: curStt, translate: curTr }); setStt(null); setTr(null); setMsg({ ok: "Defaults saved." }); }
-    catch (e: any) { setMsg({ err: e.message }); }
-  }
-
-  return (
-    <section className="card">
-      <div className="panel-head">
-        <h2>Models</h2>
-        <button onClick={refresh} disabled={busy}>{busy ? "Checking models…" : "Fetch models"}</button>
-      </div>
-      <p className="muted small">
-        {m.fetchedAt ? `Last checked ${m.fetchedAt.toDate().toLocaleString()}${m.fetchedBy ? ` by ${m.fetchedBy}` : ""}. `
-          : "Not checked yet. "}
-        Fetching asks Sarvam which models exist, tries each one, and saves the ones that work. People can still pick a
-        different model per file under Models.
-      </p>
-      <div className="model-grid two">
-        <label className="field">
-          <span>Default speech to text</span>
-          <ModelSelect compact={false} label="Default speech to text" list={m.stt} value={curStt} onChange={setStt} />
-          <span className="muted small">Used unless a file picks another</span>
-        </label>
-        <label className="field">
-          <span>Default translation</span>
-          <ModelSelect compact={false} label="Default translation" list={m.translate} value={curTr} onChange={setTr} />
-          <span className="muted small">Used for English translation</span>
-        </label>
-      </div>
-      {dirty && <div className="actions"><button className="primary" onClick={save}>Save defaults</button></div>}
-      {msg.err && <p className="error small">{msg.err}</p>}
-      {msg.ok && <p className="ok small">{msg.ok}</p>}
-      <ModelTable title="Speech to text" list={m.stt} />
-      <ModelTable title="Translation" list={m.translate} />
-    </section>
-  );
-}
-
-function ModelTable({ title, list }: { title: string; list: ModelInfo[] }) {
-  const ok = list.filter((x) => x.available), no = list.filter((x) => !x.available);
-  return (
-    <details className="mtable">
-      <summary>
-        <span className="mt-title">{title}</span>
-        <span className="mt-sum small">
-          <span className="ok">{ok.length} work</span>
-          <span className="muted">of {list.length} {list.length === 1 ? "model" : "models"}</span>
-          {ok.length > 0 && <span className="mt-chips">{ok.map((x) => <span key={x.id} className="chip">{x.id}</span>)}</span>}
-        </span>
-        <span className="chev" aria-hidden />
-      </summary>
-      <ul>
-        {[...ok, ...no].map((x) => (
-          <li key={x.id}>
-            <span className={`dot ${x.available ? "on" : ""}`} aria-hidden />
-            <span className="mid">{x.id}</span>
-            <span className={`mstate small ${x.available ? "ok" : "muted"}`}>{x.available ? "Works" : "Can't use"}</span>
-            {!x.available && <span className="mreason muted small" title={x.reason}>{plainReason(x.id, x.reason)}</span>}
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
-}
-
-function ListCard(p: { title: string; hint: string; list: "allowlist" | "admins"; emails: string[]; onChange: () => void }) {
+function ListCard(p: { title: string; hint: string; list: "allowlist" | "admins"; emails: string[]; keyUsers?: string[]; admins?: string[]; onChange: () => void }) {
   const [email, setEmail] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  async function run(e: string, add: boolean) {
+  const run = (e: string, add: boolean) => act(async () => {
+    await setAccess({ list: p.list, email: e, add });
+    if (add) setEmail("");
+  });
+  async function act(fn: () => Promise<unknown>) {
     setErr(""); setBusy(true);
     try {
-      await setAccess({ list: p.list, email: e, add });
-      if (add) setEmail("");
-      p.onChange();
+      await fn();
+      await p.onChange();
     } catch (x: any) {
       setErr(x.message);
     } finally { setBusy(false); }
@@ -193,7 +73,19 @@ function ListCard(p: { title: string; hint: string; list: "allowlist" | "admins"
       <p className="muted small">{p.hint}</p>
       <ul className="emails">
         {p.emails.map((e) => (
-          <li key={e}><span>{e}</span><button className="link" onClick={() => run(e, false)} disabled={busy}>Remove</button></li>
+          <li key={e}>
+            <span>{e}</span>
+            {p.keyUsers && (
+              <label className="switch key-switch" title={p.admins?.includes(e) ? "Admins can always use the admin key" : undefined}>
+                <span className="small">Admin key</span>
+                <input type="checkbox" role="switch" aria-label={`${e} can use the admin key`} disabled={busy || p.admins?.includes(e)}
+                  checked={p.keyUsers.includes(e) || !!p.admins?.includes(e)}
+                  onChange={(x) => { const allow = x.target.checked; act(() => setKeyAccess({ email: e, allow })); }} />
+                <span className="knob" aria-hidden />
+              </label>
+            )}
+            <button className="link" onClick={() => run(e, false)} disabled={busy}>Remove</button>
+          </li>
         ))}
         {p.emails.length === 0 && <li className="muted">Nobody yet. Add an email below.</li>}
       </ul>
@@ -206,12 +98,6 @@ function ListCard(p: { title: string; hint: string; list: "allowlist" | "admins"
   );
 }
 
-/** Sarvam's raw errors are long; say what they mean for this app. Full text stays in the tooltip. */
-function plainReason(id: string, r?: string) {
-  if (!r) return "Sarvam didn't accept a test file.";
-  if (/realtime|stream/i.test(id + r)) return "Live streaming only. This app sends whole files.";
-  if (/language/i.test(r)) return "Needs a fixed language, so it can't handle mixed Hinglish.";
-  if (/deprecat/i.test(r)) return "Retired by Sarvam.";
-  if (/invalid model|not supported|supported models/i.test(r)) return "Not offered for file uploads.";
-  return r.length > 90 ? r.slice(0, 88) + "…" : r;
-}
+const DEMO_CFG: Config = { // local screenshots only
+  allowlist: ["editor@example.com", "friend@example.com", "preview@example.com"], adminKeyUsers: ["editor@example.com"], admins: ["preview@example.com"],
+};

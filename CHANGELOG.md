@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+- Personal Sarvam keys: people add their own in Settings, stored encrypted. An own key always wins over the admin key.
+- Admins choose who may use the admin key, per person, on the Admin page.
+- Settings page: appearance, own key, and defaults for new files. The admin key and models moved here from Admin.
+- README banner and screenshots, MIT licence, contributing and security guides, tests for keys and access.
+
+### Changed
+- Approved people no longer use the admin key automatically.
+- `deploy.sh` reads the deploy account from `deploy.env`.
+
+### Fixed
+- A clean clone builds: the editor demo no longer needs a file from outside the repository.
+- Phones: pages with a switch no longer scroll sideways, and Sign out stays visible for accounts without a photo.
+
+## 2026-12-23
+
 ### Fixed
 - Worker: `Sarvam._post` rewinds every upload before each attempt. Retries after a 429, 5xx or network error used
   to re-send an exhausted file handle (empty body), which Sarvam rejects with

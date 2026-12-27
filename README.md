@@ -1,91 +1,85 @@
-# SRTed
+<p align="center"><img src="docs/assets/banner.png" alt="SRTed: subtitles for stand-up and Hinglish video, on screen only while the line is spoken" width="100%"></p>
 
-Said “sorted”. Tagline: *Your subtitles, SRTed.* AI subtitles for stand-up and Hinglish videos.
+SRTed (say "sorted") turns an audio or video file into subtitles. Each sentence gets its own line, timed to the words, and
+the screen clears when the speaker stops, so a punchline isn't left hanging through the laugh.
 
-Upload audio or video, get an SRT with one subtitle per sentence, shown only while it's spoken.
-Outputs: Hinglish (Roman letters, verbatim), English translation, native script, or English speech.
+**Live site:** [srted.web.app](https://srted.web.app). Anyone can sign in with Google; an admin has to approve your email before you can upload.
 
-Live: https://srted.web.app (also https://srtgenai.web.app and https://ai-subs-amrit.web.app). Admin: `/admin`.
-Firebase / GCP project: `ai-subs-amrit` ("SRTed"), Blaze, ₹500/month budget alert. Region `us-central1`.
+![The SRTed home page: upload options on the left, files and their progress on the right](docs/assets/home.png)
 
-## Docs
+## What it does
 
-- [Architecture](docs/ARCHITECTURE.md): components, functions, data model, access, secrets
-- [Worker pipeline](docs/WORKER.md): stages, output types, Sarvam retries, tunables
-- [Deploy](docs/DEPLOY.md): `deploy.sh` modes, setup, key rotation, cost
-- [Development](docs/DEVELOPMENT.md): local runs, tests, layout
-- [Changelog](CHANGELOG.md)
+- **Four kinds of text:** Hinglish in Roman letters, an English translation, the language's own script (10 Indian languages), or plain English speech.
+- **Word-level timing:** every word is aligned to the audio, then lines break at sentence ends and at pauses you choose.
+- **Checks itself:** suspicious lines are transcribed again. Lines with no speech behind them are removed, doubtful ones are listed for you.
+- **Browser editor:** play the audio, fix text, drag timings on the waveform, and make short "up to N words" versions.
+- **Exports:** SRT, or karaoke-style ASS with each word lit as it's spoken.
+- **Sharing:** give one person view or edit access to one file.
+- **Your own API key:** people use their own [Sarvam](https://dashboard.sarvam.ai) key, or the admin's key if the admin allows it.
+
+![The editor: caption preview, waveform timeline and editable lines](docs/assets/editor.png)
 
 ## How it works
 
+```mermaid
+flowchart LR
+  B[Browser] -->|upload| S[(Cloud Storage)]
+  B -->|createJob| F[Cloud Functions]
+  F -->|job + which key| D[(Firestore)]
+  F -->|start| W[Cloud Run worker]
+  S --> W
+  W <-->|speech to text, translation| V[Sarvam API]
+  W -->|word timing| M[MMS aligner]
+  W -->|SRT, words, audio copy| S
+  W -->|live progress| D
+  D --> B
 ```
-browser ──upload──▶ Cloud Storage uploads/{uid}/…          (deleted after processing, lifecycle 1 day)
-   │
-   └─callable createJob ─▶ Firestore jobs/{id} ─▶ Cloud Run Job "subs-worker" (JOB_ID override)
-                                                    1. ffmpeg → 16 kHz mono wav
-                                                    2. cut 2–9 s segments at pauses
-                                                    3. Sarvam STT (chosen model, mode=translit)
-                                                    4. MMS forced alignment → one subtitle per sentence,
-                                                       also split where the speaker pauses ≥ pauseSplit s (default 0.6)
-                                                    5. verify: re-transcribe flagged lines, drop invented ones
-                                                    6. translate / transliterate per line (if chosen)
-                                                  ─▶ outputs/{uid}/{id}/<name> - <type>.srt + audio.mp3 (48 kbps, for the editor)
-browser editor (/edit/{id}) ── plays audio.mp3, edits text/times ──▶ outputs/{uid}/{id}/edited.srt (Download prefers it)
+
+The upload is deleted once the subtitles are ready. A small audio copy stays 30 days so the file can be edited.
+More in [Architecture](docs/ARCHITECTURE.md) and [Worker pipeline](docs/WORKER.md).
+
+## Whose key pays
+
+```mermaid
+flowchart TD
+  U[Approved person starts a file] --> O{Saved their own key?}
+  O -->|yes| OWN[Their key is used]
+  O -->|no| A{Admin, or allowed to use the admin key?}
+  A -->|yes| ADM[The admin key is used]
+  A -->|no| N[Asked to add a key in Settings]
 ```
 
-| Piece | Where |
-|---|---|
-| Website (Vite + React) | `web/` → Firebase Hosting, two sites |
-| Callable functions | `functions/src/index.ts`: `createJob`, `deleteJob`, `shareJob`, `adminGetConfig`, `adminSetSarvamKey`, `adminSetAccess`, `adminFetchModels`, `adminSetDefaults` |
-| Worker | `worker/` → Docker image (CPU torch + baked 1.2 GB MMS model) → Cloud Run Job, 2 vCPU / 4 GiB |
-| Sarvam key | Secret Manager `sarvam-api-key` (only newest version enabled) |
-| Data | Firestore: `jobs`, `allowlist/{email}`, `admins/{email}`, `settings/models`, `config/sarvam` |
+Personal keys are encrypted before they are stored, and no browser can read them back, not even an admin's.
+See [Settings and API keys](docs/SETTINGS.md).
 
-Access: Google sign-in; only emails in `allowlist` or `admins` can upload (enforced in Storage rules and
-`createJob`). 20 files per user per day (admins unlimited).
+## Run your own
 
-Models: Sarvam has no model-list API for speech/translation. **Fetch models** (admin) sends an invalid model
-name, reads the accepted names from the error, tries each with 1 s of silence, and stores the result in
-`settings/models`. Users pick per file under *Models*; admins set defaults.
-
-Editor: each finished file has **Play and edit**. Audio plays with the current line on a video-style screen; the
-timeline shows the waveform with draggable subtitle blocks (drag edges = start/end, drag body = move, wheel = scroll,
-ctrl/cmd + wheel = zoom). Lines: edit text and times, set start/end to the playhead, split at playhead, join with next,
-add, delete, undo/redo. Save writes `edited.srt` (Storage rule lets the owner write only that file).
-**Words and versions:** the worker saves `doc.json`: every word with its time, plus caption breaks per version
-(`web/src/doc.ts` explains the model). Text and timing edits change the words, so they show in every version and
-every download; splits and joins are per version. "+ New version" makes "up to N words" captions (breaks still
-respect sentence ends and pauses, no single-word leftovers). Download offers SRT or a karaoke ASS (word lit as it's
-spoken, or classic fill), styled in the browser. Older files get estimated word times until "Get exact word timings"
-runs `prepareWords` (worker `MODE=words`: re-aligns words from `audio.mp3`, no Sarvam cost).
-
-**Sharing:** the owner shares one file by email as *Can edit* or *Can view* (`shareJob` writes `sharedWith` and
-`editors` on the job; Firestore and Storage rules read them). People see it under "Shared with you" after signing in
-with that email; they don't need to be on the allowlist, and sharing never gives upload rights. No email is sent.
-Admins can open, edit, share and delete any file from `/admin`. Saving
-compares the stored `doc.json` generation with the one opened, so two editors can't silently overwrite each other.
-
-**Delete** removes the job doc, SRT, edits, audio copy and any leftover upload (`deleteJob`, owner or admin).
-
-## Deploy
+You need a Firebase project on the Blaze plan, a Sarvam API key, Node 22, and the `gcloud` and `firebase` CLIs. Docker isn't needed.
 
 ```bash
-./deploy.sh ai-subs-amrit          # everything (idempotent)
-./deploy.sh ai-subs-amrit worker   # after editing worker/  (~10 min Cloud Build)
-./deploy.sh ai-subs-amrit app      # functions + rules + website
+git clone https://github.com/amrit-dash/SRTed.git
+cd SRTed
+cp deploy.env.example deploy.env     # set your Google account
+./deploy.sh your-project-id
 ```
-Runs as amrit.dash60@gmail.com. Needs `gcloud`, `firebase`, Node 22. No Docker needed (Cloud Build).
-gcloud's bundled Python 3.14 breaks `gcloud storage`; the script uses Homebrew Python 3.13 when present.
 
-One-time manual step for a new project: Firebase console → Authentication → enable Google.
+Before the first deploy, change the three Hosting site names in `firebase.json` to your own, and enable Google sign-in in the
+Firebase console. [Deploy](docs/DEPLOY.md) has the full steps and running costs.
 
-Local worker run (needs ffmpeg + `pip install torch==2.5.1 torchaudio==2.5.1 requests`):
-`SARVAM_API_KEY=… python worker/pipeline.py in.mp4 out.srt hinglish`
+To work on the code, see [Development](docs/DEVELOPMENT.md).
 
-Tests: `cd worker && python -m pytest -q tests` (see [Development](docs/DEVELOPMENT.md)).
+## Docs
 
-## Cost
+| | |
+|---|---|
+| [Settings and API keys](docs/SETTINGS.md) | Adding a key, the admin key, defaults |
+| [Architecture](docs/ARCHITECTURE.md) | Functions, data, access rules, secrets |
+| [Worker pipeline](docs/WORKER.md) | From audio to timed lines |
+| [Deploy](docs/DEPLOY.md) | Setup, upgrades, key rotation, cost |
+| [Development](docs/DEVELOPMENT.md) | Local runs and tests |
+| [Contributing](CONTRIBUTING.md), [Security](SECURITY.md), [Changelog](CHANGELOG.md) | |
 
-Free tier covers normal use: Hosting, Firestore, Functions, Cloud Run (~5–10 vCPU-min per hour of audio),
-Storage in us-central1. Small fixed cost: Artifact Registry for the ~2.5 GB worker image (cleanup keeps 2).
-Sarvam usage is billed by Sarvam.
+## License
+
+The code is [MIT](LICENSE). The worker downloads Meta's MMS alignment model, which has its own licence (CC BY-NC 4.0,
+non-commercial). Check it, or swap the aligner, before using SRTed commercially. Sarvam's API has its own terms.

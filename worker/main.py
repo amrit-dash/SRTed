@@ -14,10 +14,10 @@ import google.auth.transport.requests
 from google.cloud import firestore, storage
 
 import pipeline
+import user_keys
 
 JOB_ID = os.environ["JOB_ID"]
 BUCKET = os.environ["BUCKET"]
-KEY = os.environ["SARVAM_API_KEY"]  # mounted from Secret Manager (sarvam-api-key:latest)
 
 STAGES = ["preparing", "transcribing", "aligning", "verifying", "converting"]
 WEIGHT = {"preparing": (0, 3), "transcribing": (3, 60), "aligning": (60, 75), "verifying": (75, 92),
@@ -108,12 +108,13 @@ def main():
 
     bucket = storage.Client().bucket(BUCKET)
     try:
+        key = user_keys.key_for(db, job)
         with tempfile.TemporaryDirectory() as d:
             # Cloud Run's disk is RAM: never keep the (up to 2 GB) video around. Pull only the audio out of it,
             # streamed straight from Cloud Storage; fall back to download -> extract -> delete.
             src, preview = os.path.join(d, "audio.wav"), os.path.join(d, "audio.mp3")
             extract_audio(bucket, job["storagePath"], src, preview, d)
-            srt, report, doc = pipeline.run(src, pipeline.Sarvam(KEY, stt_model=job.get("sttModel", "saaras:v3"),
+            srt, report, doc = pipeline.run(src, pipeline.Sarvam(key, stt_model=job.get("sttModel", "saaras:v3"),
                                                        translate_model=job.get("translateModel", "mayura:v1")), job.get("output", "hinglish"),
                                        job.get("language", "hi-IN"), progress=progress,
                                        pause=float(job.get("pauseSplit", pipeline.PAUSE_SPLIT)))

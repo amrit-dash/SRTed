@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { User } from "firebase/auth";
 import { collection, doc, limit, onSnapshot, orderBy, query, where } from "firebase/firestore";
 import { getBlob, ref, uploadBytesResumable } from "firebase/storage";
-import { call, db, Job, LANGS, MODEL_FALLBACK, ModelSettings, Output, OUTPUTS, storage } from "./firebase";
+import { call, db, Job, LANGS, MODEL_FALLBACK, ModelInfo, ModelSettings, Output, OUTPUTS, storage } from "./firebase";
 import { link } from "./nav";
+import { Access, keyInUse, Profile, startingPrefs } from "./profile";
 import { captions, Doc, toSrt } from "./doc";
 import { roleOf, ShareDialog, ShareIcon, shareJob } from "./Share";
 
@@ -85,9 +86,9 @@ function SharedList({ jobs, user }: { jobs: Job[]; user: User }) {
   );
 }
 
-export default function Home({ user, approved = true }: { user: User; approved?: boolean }) {
+export default function Home({ user, access, profile }: { user: User; access: Access; profile: Profile }) {
   const { shared, err } = useShared(user);
-  if (approved) return <Workspace user={user} shared={shared ?? []} sharedErr={err} />;
+  if (access.approved) return <Workspace user={user} access={access} profile={profile} shared={shared ?? []} sharedErr={err} />;
   // No upload rights: only what's been shared with them.
   if (shared === null) return <div className="card skeleton" aria-busy="true"><div /><div /><div /></div>;
   if (!shared.length) return (
@@ -99,10 +100,13 @@ export default function Home({ user, approved = true }: { user: User; approved?:
   return <section className="queue only-shared"><SharedList jobs={shared} user={user} /></section>;
 }
 
-function Workspace({ user, shared, sharedErr }: { user: User; shared: Job[]; sharedErr: string }) {
+type WorkspaceProps = { user: User; access: Access; profile: Profile; shared: Job[]; sharedErr: string };
+function Workspace({ user, access, profile, shared, sharedErr }: WorkspaceProps) {
+  const start0 = startingPrefs(profile.prefs); // the person's defaults; anything changed below is for this file only
+  const keySource = keyInUse(access, profile);
   const [file, setFile] = useState<File | null>(null);
-  const [output, setOutput] = useState<Output>("hinglish");
-  const [lang, setLang] = useState("hi-IN");
+  const [output, setOutput] = useState<Output>(start0.output);
+  const [lang, setLang] = useState(start0.language);
   const [upload, setUpload] = useState<number | null>(null);
   const [err, setErr] = useState("");
   const [jobs, setJobs] = useState<Job[] | null>(null);
@@ -110,12 +114,13 @@ function Workspace({ user, shared, sharedErr }: { user: User; shared: Job[]; sha
   const models = useModels();
   const [stt, setStt] = useState<string | null>(null);
   const [tr, setTr] = useState<string | null>(null);
-  const [splitOn, setSplitOn] = useState(true);
-  const [pause, setPause] = useState(0.6);
+  const [splitOn, setSplitOn] = useState(start0.pauseSplit > 0);
+  const [pause, setPause] = useState(start0.pauseSplit || 0.6);
   const input = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLDetailsElement>(null);
-  const sttModel = stt ?? models.defaults.stt;
-  const trModel = tr ?? models.defaults.translate;
+  const works = (list: ModelInfo[], id: string | null) => (list.some((m) => m.id === id && m.available) ? id : null);
+  const sttModel = stt ?? works(models.stt, start0.stt) ?? models.defaults.stt;
+  const trModel = tr ?? works(models.translate, start0.translate) ?? models.defaults.translate;
   const chosen = OUTPUTS.find((o) => o.id === output)!;
 
   useEffect(() => {
@@ -266,10 +271,12 @@ function Workspace({ user, shared, sharedErr }: { user: User; shared: Job[]; sha
         </section>
 
         <div className="go">
-          <button className="primary big wide" disabled={!file || upload !== null} onClick={start}>
+          {!keySource && <p className="banner">Add your Sarvam API key before making subtitles. <a href="/settings" onClick={link}>Open Settings</a></p>}
+          <button className="primary big wide" disabled={!file || upload !== null || !keySource} onClick={start}>
             {upload !== null ? `Uploading ${Math.round(upload * 100)}%` : "Generate SRT"}
           </button>
           {upload !== null && <div className="bar"><div style={{ width: `${upload * 100}%` }} /></div>}
+          {keySource && <p className="muted small">Uses {keySource === "own" ? <>your Sarvam key ending in {profile.key!.last4}</> : "the admin's Sarvam key"}. <a href="/settings" onClick={link}>Change</a></p>}
           <p className="muted small">The original file is deleted once the SRT is ready. A small audio copy stays 30 days so you
             can edit the subtitles.</p>
           {err && <p className="error small" role="alert">{err}</p>}
@@ -489,9 +496,9 @@ function ago(d: Date) {
 
 const ts = (minAgo: number) => ({ toDate: () => new Date(Date.now() - minAgo * 60000) });
 const DEMO_JOBS: Job[] = import.meta.env.DEV ? [
-  { id: "a", uid: "preview", email: "", fileName: "output.wav", output: "hinglish", sttModel: "saaras:v3", status: "running", stage: "transcribing", progress: 34, createdAt: ts(1) },
+  { id: "a", uid: "preview", email: "", fileName: "Tuesday set.wav", output: "hinglish", sttModel: "saaras:v3", status: "running", stage: "transcribing", progress: 34, createdAt: ts(1) },
   { id: "b", uid: "preview", email: "", fileName: "Standup set, Bengaluru.mp4", output: "english", sttModel: "saaras:v3", translateModel: "mayura:v1", status: "running", stage: "aligning", progress: 68, createdAt: ts(6) },
-  { id: "c", uid: "preview", sharedWith: ["one@example.com", "two@example.com"], editors: ["one@example.com"], email: "", fileName: "Aman Final Draft.mp4", output: "hinglish", sttModel: "saaras:v3", status: "done", progress: 100, outputPath: "x", createdAt: ts(40),
+  { id: "c", uid: "preview", sharedWith: ["one@example.com", "two@example.com"], editors: ["one@example.com"], email: "", fileName: "Open mic, final cut.mp4", output: "hinglish", sttModel: "saaras:v3", status: "done", progress: 100, outputPath: "x", createdAt: ts(40),
     report: { subtitles: 247, duration: 690, on_screen: 410, checked: 31, removed: 1, spot_check: 0.96, pauseSplit: 0.6,
       review: [{ start: 312, text: "Kya hai?", action: "flag", heard_around: "Bhai! Really!" }] } },
   { id: "d", uid: "preview", email: "", fileName: "podcast-ep12.m4a", output: "native", language: "ta-IN", sttModel: "saarika:v2.5", status: "error", stage: "transcribing", error: "Sarvam rejected the API key.", createdAt: ts(300) },
